@@ -315,6 +315,7 @@ def _call_vertex_json(
     cfg: dict[str, Any],
     label: str = "Pass 2",
     token_tracker: dict[str, int] | None = None,
+    thinking_budget: int | None = None,
 ) -> list[dict[str, Any]]:
     """Shared retry + throttling wrapper for structured JSON Vertex AI calls."""
     attempts = max(1, int(cfg.get("retry_attempts", 5)))
@@ -323,13 +324,18 @@ def _call_vertex_json(
     retry_max = float(cfg.get("retry_max_delay_sec", 60.0))
     min_interval = float(cfg.get("min_request_interval_sec", 2.0))
 
+    if thinking_budget is not None and int(thinking_budget) > 0:
+        thinking_cfg = types.ThinkingConfig(thinking_budget=int(thinking_budget))
+    else:
+        thinking_cfg = types.ThinkingConfig(thinking_level=thinking_level)
+
     contents = [types.Content(role="user", parts=parts)]
     generation_config = types.GenerateContentConfig(
         temperature=0.1,
         max_output_tokens=max_output_tokens,
         response_mime_type="application/json",
         response_schema=schema,
-        thinking_config=types.ThinkingConfig(thinking_level=thinking_level),
+        thinking_config=thinking_cfg,
     )
 
     for attempt in range(1, attempts + 1):
@@ -490,14 +496,15 @@ def audit_and_refine_transcript(
     audio_extractor_fn: Any = None,
     config: dict[str, Any] | None = None,
     token_tracker: dict[str, int] | None = None,
-    max_flagged: int = 12,
+    max_flagged: int | None = None,
 ) -> list[dict[str, Any]]:
     """Pass 3: Full-session doctrinal consistency, polarity, and homophone audit.
 
     1) Scans the complete translated lecture alongside live Mandarin anchors to spot
        logical/causal polarity flips, absurd ASR hallucinations, or corrupted citations.
-    2) For each flagged region, extracts a generous ±8s audio window and re-evaluates
-       directly from audio with HIGH thinking to produce final corrected text.
+    2) For each flagged region (capped by severity and group budget), extracts a focused
+       same-turn audio window and re-evaluates directly from audio with a bounded thinking
+       budget to prevent runaway thinking loops while producing accurate corrections.
     Returns a list of audit diagnostic records describing every fix applied.
     """
     if not bo_rows:
@@ -509,6 +516,13 @@ def audit_and_refine_transcript(
     location = cfg.get("location", "global")
     model_name = cfg.get("model_name", "gemini-3.1-pro-preview")
     max_output_tokens = int(cfg.get("max_output_tokens", 65535))
+    audit_thinking_level = str(cfg.get("pass3_audit_thinking_level", "HIGH")).strip().upper() or "HIGH"
+    audit_thinking_budget = int(cfg.get("pass3_audit_thinking_budget", 0))
+    fix_thinking_budget = int(cfg.get("pass3_fix_thinking_budget", 8192))
+    audit_max_output_tokens = min(max_output_tokens, int(cfg.get("pass3_audit_max_output_tokens", 32768)))
+    fix_max_output_tokens = min(max_output_tokens, int(cfg.get("pass3_fix_max_output_tokens", 16384)))
+    effective_max_flagged = int(max_flagged if max_flagged is not None else cfg.get("pass3_max_flagged", 12))
+    max_groups = max(1, int(cfg.get("pass3_max_groups", 12)))
 
     if not api_key and not project:
         return []
@@ -541,7 +555,7 @@ def audit_and_refine_transcript(
 You are a senior Tibetan Buddhist doctrinal editor auditing a complete translated Lamrim lecture.
 Below is the full sequence of Tibetan segments (`BO`), their Traditional Chinese translations (`ZH`), and the live Mandarin interpreter's summary (`[現場口譯大意]`) for each speaking turn.
 
-Identify ONLY severe errors (up to {max_flagged} items) in these four categories:
+Identify ONLY severe errors (up to {effective_max_flagged} items) in these four categories:
 1. **Causal / Polarity / Conditional Reversal**: Chinese translation states the exact opposite of Buddhist logic, contradicts itself across adjacent clauses (e.g. "if without this foundation, the previous ones exist, on the foundation of prior mind-training..." caused by mishearing `གཞི་ལ་མ་སོང་ན` vs `གཞི་ནས་`), or contradicts the live Mandarin interpreter anchor (e.g. "pain makes attachment decrease" vs interpreter "makes attachment grow").
 2. **Pronoun / Subject Hallucination or Grammar Flip**: E.g. translating impersonal `སྔོན་མ་དེ་གས་` ("those preceding stages/points") as fabricated people like "（大成就者）", or flipping dative `རང་སོ་སོར་` ("could not urge ourselves") into wrong agent `རང་སོ་སོས་`.
 3. **Absurd ASR Homophone Hallucination**: Nonsensical physical/modern words inconsistent with surrounding sentences (e.g., "jumping into a ravine" right before "mind becomes broad", "taxi driver", "textbook/logical proof" when the Geshe is merely looking for a page in the scripture).
@@ -562,29 +576,36 @@ Full Lecture Transcript:
         model_name=model_name,
         parts=[types.Part.from_text(text=audit_prompt)],
         schema=PASS3_AUDIT_SCHEMA,
-        thinking_level="HIGH",
-        max_output_tokens=max_output_tokens,
+        thinking_level=audit_thinking_level,
+        thinking_budget=audit_thinking_budget if audit_thinking_budget > 0 else None,
+        max_output_tokens=audit_max_output_tokens,
         cfg=cfg,
         label="Pass 3 Audit",
         token_tracker=token_tracker,
     )
 
     valid_flagged = []
-    for item in flagged[:max_flagged]:
+    seen_indices: set[int] = set()
+    for rank, item in enumerate(flagged):
+        if len(valid_flagged) >= effective_max_flagged:
+            break
         try:
             sidx = int(item.get("seg_index"))
         except (TypeError, ValueError):
             continue
-        if 0 <= sidx < len(bo_rows):
-            valid_flagged.append({"seg_index": sidx, "issue": str(item.get("issue", "")).strip()})
+        if 0 <= sidx < len(bo_rows) and sidx not in seen_indices:
+            seen_indices.add(sidx)
+            valid_flagged.append(
+                {
+                    "seg_index": sidx,
+                    "issue": str(item.get("issue", "")).strip(),
+                    "severity_rank": rank,
+                }
+            )
 
     if not valid_flagged:
         print("[Pass 3 Audit] No severe contradictions or hallucinations flagged.")
         return []
-
-    print(f"[Pass 3 Audit] Flagged {len(valid_flagged)} segment(s) for targeted HIGH-thinking audio review.")
-    if audio_extractor_fn is None:
-        return valid_flagged
 
     # Group nearby flagged indices (same turn, within 2 indices and 30s) into focused review windows
     valid_flagged.sort(key=lambda x: x["seg_index"])
@@ -603,6 +624,19 @@ Full Lecture Transcript:
             groups[-1].append(item)
         else:
             groups.append([item])
+
+    if len(groups) > max_groups:
+        # Keep the top-severity groups, then restore chronological order
+        groups.sort(key=lambda g: min(x["severity_rank"] for x in g))
+        groups = groups[:max_groups]
+        groups.sort(key=lambda g: g[0]["seg_index"])
+
+    print(
+        f"[Pass 3 Audit] Flagged {len(valid_flagged)} segment(s) -> reviewing {len(groups)} window(s) "
+        f"(thinking_budget={fix_thinking_budget} tok/clip)."
+    )
+    if audio_extractor_fn is None:
+        return valid_flagged
 
     audit_records: list[dict[str, Any]] = []
     for grp in groups:
@@ -680,7 +714,8 @@ Segments to Verify:
             parts=parts,
             schema=PASS2_TRANSLATION_SCHEMA,
             thinking_level="HIGH",
-            max_output_tokens=max_output_tokens,
+            thinking_budget=fix_thinking_budget if fix_thinking_budget > 0 else None,
+            max_output_tokens=fix_max_output_tokens,
             cfg=cfg,
             label=f"Pass 3 Audio Fix ({win_start:.0f}-{win_end:.0f}s)",
             token_tracker=token_tracker,

@@ -60,6 +60,18 @@ LAMRIM_PRESETS: dict[str, str] = {
 - 阿底峽尊者（ཇོ་བོ་རྗེ་དཔལ་ལྡན་ཨ་ཏི་ཤ / མར་མེ་མཛད་དཔལ་ཡེ་ཤེས）、宗喀巴大師（རྗེ་ཙོང་ཁ་པ）
 - 造者殊勝（མཛད་པ་པོ་ཆེ་བའི་ཡོན་ཏན）、法殊勝（ཆོས་ཀྱི་ཆེ་བའི་ཡོན་ཏན）、如何講聞相應正法（ཆོས་ཇི་ལྟར་ཉན་བཤད་བྱ་བའི་ཚུལ）
 """.strip(),
+    "15": """
+本堂課進度：《菩提道次第廣論》道前基礎・如何說聞二種殊勝相應正法（約第 15~16 頁：聽聞軌理、講說軌理）
+- 科判：如何說聞二種殊勝相應正法（ཆོས་ཇི་ལྟར་ཉན་བཤད་བྱ་བའི་ཚུལ）、聽聞軌理（ཉན་པའི་ཚུལ）、講說軌理（བཤད་པའི་ཚུལ）、於完結時共作軌理（མཇུག་ཏུ་ཐུན་མོང་དུ་བྱ་བའི་ཚུལ）
+- 思惟聞法所有勝利（ཐོས་པའི་ཕན་ཡོན）：
+  - 《聽聞集》（ཐོས་པའི་ཚོམས）：由聞知諸法，由聞遮諸惡，由聞斷無義，由聞得涅槃（ཐོས་པས་ཆོས་རྣམས་ཤེས་པར་འགྱུར། ཐོས་པས་སྡིག་པ་ལྡོག་པར་བྱེད། ཐོས་པས་དོན་མེད་སྤོང་བར་བྱེད། ཐོས་པས་མྱ་ངན་འདས་པ་འཐོབ།）。黑暗障室縱具眼莫見，生人具慧未聞不知善惡法；具眼得燈見諸色，聽聞能知善惡法。
+  - 《本生論》（སྐྱེས་རབས）：聽聞隨轉修心要，少力即脫生死城。
+  - 五想聽聞正法（引《菩薩地》）：珍寶想（དཀོན་པོ་རིན་པོ་ཆེའི་འདུ་ཤེས）、眼目想（མིག་གི་འདུ་ཤེས）、光明想（སྣང་བའི་འདུ་ཤེས）、大勝利想（ཕན་ཡོན་ཆེན་པོའི་འདུ་ཤེས）、無罪想（ཉེས་པ་མེད་པའི་འདུ་ཤེས）。
+- 於法法師發起承事（ཆོས་དང་ཆོས་སྨྲ་བ་ལ་རིམ་གྲོ་བསྐྱེད་པ）：引《地藏經》起如佛想，離高舉、離輕蔑雜染、不作意五處所；引《本生論》處極低劣座，如病聽醫言。
+- 正聞軌理（正聽軌理）：
+  - 斷器三過（སྣོད་ཀྱི་སྐྱོན་གསུམ）：若器倒覆（ཁ་སྦུབ་པ，若不屬耳）、縱向上然不淨潔（དྲི་མ་ཅན，若有邪執）、雖淨潔若底穿漏（ཞབས་རྡོལ་བ，不持文義忘念失壞）。
+  - 依六種想（依六想）：病者想（ནད་པའི་འདུ་ཤེས）、醫者想（སྨན་པའི་འདུ་ཤེས）、藥物想（སྨན་གྱི་འདུ་ཤེས）、療病想/起殷重修想（ནད་འཚོ་བའི་འདུ་ཤེས）、善士想/如來想（དེ་བཞིན་གཤེགས་པ་ལ་སྐྱེས་བུ་དམ་པའི་འདུ་ཤེས）、法久住想（ཆོས་ཀྱི་ཚུལ་ལ་ཡུན་རིང་དུ་གནས་པའི་འདུ་ཤེས）。
+""".strip(),
     "73": """
 《菩提道次第廣論》道前基礎～共下士道（約第 72~76 頁：於暇滿依如何取心要之理、次第引導）
 - 科判：依已如何修心之理（ཐོག་མར་བསྟེན་ནས་བློ་ཇི་ལྟར་སྦྱང་བ）、於暇滿依如何取心要之理（དལ་བའི་རྟེན་ལ་སྙིང་པོ་ལེན་པའི་ཚུལ）、勸取暇滿大義（དལ་བའི་རྟེན་ལ་སྙིང་པོ་བླང་བའི་ཆེད་དུ་བསྐུལ་བ）、第二正明取心要之理分三（གཉིས་པ་སྙིང་པོ་ལེན་ཚུལ་དངོས་ལ་གསུམ）
@@ -171,6 +183,13 @@ def get_vertex_config() -> dict[str, Any]:
         "enable_pass3_audit": os.getenv("ENABLE_PASS3_AUDIT", "1").strip().lower() not in {"0", "false", "no"},
         "turn_chunking": os.getenv("TURN_CHUNKING", "1").strip().lower() not in {"0", "false", "no"},
         "max_output_tokens": int(os.getenv("VERTEX_MAX_OUTPUT_TOKENS", "65535")),
+        "pass3_audit_thinking_level": os.getenv("VERTEX_PASS3_AUDIT_THINKING_LEVEL", "HIGH").strip().upper(),
+        "pass3_audit_thinking_budget": int(os.getenv("VERTEX_PASS3_AUDIT_THINKING_BUDGET", "0")),
+        "pass3_fix_thinking_budget": int(os.getenv("VERTEX_PASS3_FIX_THINKING_BUDGET", "8192")),
+        "pass3_audit_max_output_tokens": int(os.getenv("VERTEX_PASS3_AUDIT_MAX_OUTPUT_TOKENS", "32768")),
+        "pass3_fix_max_output_tokens": int(os.getenv("VERTEX_PASS3_FIX_MAX_OUTPUT_TOKENS", "16384")),
+        "pass3_max_flagged": int(os.getenv("VERTEX_PASS3_MAX_FLAGGED", "12")),
+        "pass3_max_groups": int(os.getenv("VERTEX_PASS3_MAX_GROUPS", "12")),
         "retry_attempts": int(os.getenv("VERTEX_RETRY_ATTEMPTS", "5")),
         "retry_initial_delay_sec": float(os.getenv("VERTEX_RETRY_INITIAL_DELAY_SEC", "5")),
         "retry_backoff_multiplier": float(os.getenv("VERTEX_RETRY_BACKOFF_MULTIPLIER", "2")),
