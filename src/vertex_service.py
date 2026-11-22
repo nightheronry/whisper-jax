@@ -338,10 +338,14 @@ def _call_vertex_json(
         thinking_config=thinking_cfg,
     )
 
+    last_empty_output = False
     for attempt in range(1, attempts + 1):
         try:
             _throttle_vertex_requests(min_interval)
             generation_config.temperature = 0.1 if attempt == 1 else min(0.8, 0.1 + 0.15 * (attempt - 1))
+            if last_empty_output and thinking_budget is None and thinking_level == "LOW":
+                # Escape transient Gemini 3.1 Pro LOW-mode empty-output decode glitch with a small thinking budget
+                generation_config.thinking_config = types.ThinkingConfig(thinking_budget=1024)
             response = client.models.generate_content(
                 model=model_name,
                 contents=contents,
@@ -359,6 +363,12 @@ def _call_vertex_json(
             _record_usage(response, token_tracker, label=label)
             if items or parsed_payload == []:
                 return items
+            um = getattr(response, "usage_metadata", None)
+            cand_tok = int(getattr(um, "candidates_token_count", 0) or 0) if um else 0
+            last_empty_output = cand_tok == 0
+            cands = getattr(response, "candidates", None) or []
+            fr = getattr(cands[0], "finish_reason", None) if cands else None
+            print(f"[WARN] {label} attempt {attempt}/{attempts} returned empty items (finish_reason={fr}).")
         except Exception as exc:
             if attempt < attempts:
                 delay = min(retry_initial * (retry_mult ** (attempt - 1)), retry_max)

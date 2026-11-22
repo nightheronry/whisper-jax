@@ -906,7 +906,10 @@ def _run_turn_aware_pipeline(
             row["ctc_greedy_bo"] = seg.get("ctc_greedy_text", "")
             bo_rows.append(row)
 
-        save_json(p2_path, {"turn_index": t_idx, "bo_rows": bo_rows})
+        if (not v_enabled) or any(r.get("text_zh") for r in bo_rows):
+            save_json(p2_path, {"turn_index": t_idx, "bo_rows": bo_rows})
+        else:
+            print(f"[WARN] Turn {t_idx} returned no Chinese translations; skipping Pass 2 cache save.")
         all_transcripts.extend(bo_rows)
         if bo_rows:
             rolling_context = format_rolling_context(bo_rows)
