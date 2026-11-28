@@ -50,8 +50,8 @@ def main() -> None:
     parser.add_argument(
         "-p",
         "--lamrim-page",
-        default="1",
-        help="Lamrim Chenmo page number preset (e.g. 1) to anchor Dharma terms",
+        default=None,
+        help="Lamrim Chenmo page/range (e.g. 15, 73-81). Auto-inferred from audio filename if omitted.",
     )
     parser.add_argument(
         "-r",

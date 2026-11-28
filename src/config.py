@@ -26,11 +26,14 @@ N_SAMPLES = 480000  # 30s @ 16kHz
 CHUNK_DURATION_MIN = 5
 
 # --- Model Registries ---
-ZH_ASR_MODEL = "deepdml/faster-whisper-large-v3-turbo-ct2"
-ZH_ANCHOR_MODEL = "Systran/faster-whisper-base"
+ZH_ASR_MODEL = os.getenv("ZH_ASR_MODEL", "phate334/Breeze-ASR-25-int8-CT2")
+FAST_LID_MODEL = os.getenv("FAST_LID_MODEL", "Systran/faster-whisper-base")
+ZH_ANCHOR_MODEL = os.getenv("ZH_ANCHOR_MODEL", "phate334/Breeze-ASR-25-int8-CT2")
 ZH_ALIGN_MODEL = "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn"
 BO_MPS_WHISPER_MODEL = "openpecha/op-whisper_small-ft-v2"
 BO_ALIGN_MODEL = "openpecha/op-wav2vec2-ft-v17"
+BO_KENLM_BIN_PATH = CACHE_DIR / "bokenlm_dharma_syl_3gram.bin"
+BO_KENLM_FALLBACK_BIN_PATH = CACHE_DIR / "bokenlm_syl_v04_3gram.bin"
 BO_KENLM_ARPA_PATH = CACHE_DIR / "bokenlm_syl_v04_3gram.arpa"
 
 # --- Device Detection ---
@@ -122,26 +125,61 @@ def _collect_nearby_lamrim_presets(page_num: int, lookback: int = 8) -> str | No
     return "\n\n".join(sections)
 
 
-def resolve_lamrim_reference(ref_arg: str | None) -> str:
-    """Resolves reference text from a page preset/range (e.g. '81', '73-81'), file path, or custom string."""
-    if not ref_arg:
-        return LAMRIM_PRESETS["1"]
+def resolve_lamrim_reference(ref_arg: str | None, audio_path: str | Path | None = None) -> str:
+    """Resolves reference text from a page/range, audio filename, file path, or custom string.
+
+    Combines curated bilingual presets with Local Scripture RAG (24-Juan CBETA Lamrim B0067
+    full text across pages 1..560 and structured《修心日光》bilingual sections).
+    """
+    from src.scripture_rag import (
+        infer_reference_from_audio_path,
+        retrieve_lamrim_page_window,
+        retrieve_lojong_sunlight_reference,
+    )
+
+    if not ref_arg or str(ref_arg).strip().lower() == "auto":
+        if audio_path is not None:
+            inferred = infer_reference_from_audio_path(audio_path)
+            if inferred:
+                if "《修心日光》" in inferred:
+                    return inferred
+                ref_arg = inferred
+        if not ref_arg or str(ref_arg).strip().lower() == "auto":
+            ref_arg = "1"
+
     raw = str(ref_arg).strip()
     cleaned = raw.lower().lstrip("p").lstrip("0") or "0"
-    if "-" in cleaned:
+
+    if "-" in cleaned and len(raw) <= 16:
         parts = [p.strip().lstrip("p").lstrip("0") or "0" for p in cleaned.split("-", 1)]
         if all(p.isdigit() for p in parts):
             lo, hi = int(parts[0]), int(parts[1])
             if lo > hi:
                 lo, hi = hi, lo
+            blocks: list[str] = []
             numeric_pages = sorted(int(k) for k in LAMRIM_PRESETS if k.isdigit())
             matched = [p for p in numeric_pages if lo <= p <= hi]
             if matched:
-                return "\n\n".join(LAMRIM_PRESETS[str(p)] for p in matched)
+                blocks.append("\n\n".join(LAMRIM_PRESETS[str(p)] for p in matched))
+            rag_win = retrieve_lamrim_page_window(lo, hi)
+            if rag_win:
+                blocks.append(rag_win)
+            if blocks:
+                return "\n\n".join(blocks)
+
     if cleaned.isdigit():
-        combined = _collect_nearby_lamrim_presets(int(cleaned), lookback=8)
+        pg = int(cleaned)
+        blocks = []
+        combined = _collect_nearby_lamrim_presets(pg, lookback=8)
         if combined:
-            return combined
+            blocks.append(combined)
+        if 1 <= pg <= 560:
+            rag_win = retrieve_lamrim_page_window(pg, pg)
+            if rag_win:
+                blocks.append(rag_win)
+        if blocks:
+            return "\n\n".join(blocks)
+
     if cleaned in LAMRIM_PRESETS:
         return LAMRIM_PRESETS[cleaned]
     if raw in LAMRIM_PRESETS:
@@ -153,6 +191,15 @@ def resolve_lamrim_reference(ref_arg: str | None) -> str:
     except OSError:
         # Long raw text strings are not valid file names; treat as raw reference text
         pass
+
+    if "修心日光" in raw and len(raw) < 700:
+        import re as _re
+
+        m_pg = _re.search(r"(?:第\s*|p[-_\s]*)0*(\d+)", raw, flags=_re.IGNORECASE)
+        pg_hint = int(m_pg.group(1)) if m_pg else None
+        lojong_supp = retrieve_lojong_sunlight_reference(page_hint=pg_hint)
+        return f"{raw}\n\n{lojong_supp}".strip()
+
     return raw
 
 

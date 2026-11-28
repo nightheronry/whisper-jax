@@ -13,6 +13,7 @@ import whisperx
 from src.audio import (
     build_lid_blocks,
     detect_block_language_zh_bo,
+    detect_hybrid_zh_bo,
     encode_audio_slice_mp3_bytes,
     group_timeline_into_turns,
     merge_for_asr,
@@ -40,9 +41,11 @@ from src.models import (
     clean_wylie_repetitions,
     decode_wav2vec2_ctc_beam,
     load_all_models,
+    load_vad_and_lid_models,
     transcribe_zh_anchor_text,
     truncate_by_ctc_syllables,
 )
+from src.scripture_rag import build_zh_anchor_initial_prompt
 from src.vertex_service import (
     audit_and_refine_transcript,
     estimate_vertex_cost_ntd,
@@ -182,12 +185,14 @@ def transcribe_zh_blocks(
     asr_models: dict[str, Any],
     align_models: dict[str, Any],
     device: str,
+    initial_prompt: str | None = None,
 ) -> list[dict[str, Any]]:
     """Transcribes Mandarin interpreter blocks and aligns word timestamps."""
     zh_model = asr_models.get("zh")
     if zh_model is None or not zh_blocks:
         return []
 
+    fw_zh = zh_model if hasattr(zh_model, "encode") else getattr(zh_model, "model", zh_model)
     rows = []
     for block in zh_blocks:
         s1 = int(block["start"] * SAMPLE_RATE)
@@ -197,12 +202,14 @@ def transcribe_zh_blocks(
             continue
 
         try:
-            seg_iter, _ = zh_model.model.transcribe(
-                audio_chunk,
-                language="zh",
-                beam_size=5,
-                condition_on_previous_text=False,
-            )
+            kwargs: dict[str, Any] = {
+                "language": "zh",
+                "beam_size": 5,
+                "condition_on_previous_text": False,
+            }
+            if initial_prompt and initial_prompt.strip():
+                kwargs["initial_prompt"] = initial_prompt.strip()
+            seg_iter, _ = fw_zh.transcribe(audio_chunk, **kwargs)
             base_segments = [{"start": float(s.start), "end": float(s.end), "text": (s.text or "").strip()} for s in seg_iter]
         except Exception as e:
             print(f"[WARN] Chinese transcription error: {e}")
@@ -438,11 +445,12 @@ def process_audio_chunk(
     asr_models = models["asr_models"]
     align_models = models["align_models"]
     zh_model = asr_models["zh"]
+    vad_model = models.get("vad_model") or getattr(zh_model, "vad_model", None)
 
     # 1. Fine-grained VAD
     raw_vad = run_vad_segments(
         audio,
-        zh_model.vad_model,
+        vad_model,
         chunk_size=8,
         vad_onset=0.45,
         vad_offset=0.30,
@@ -567,34 +575,86 @@ def process_audio_chunk(
 
 def _detect_global_vad_and_turns(
     audio: np.ndarray,
-    zh_model: Any,
+    vad_model: Any,
+    lid_fast: Any,
+    lid_verifier: Any | None = None,
     max_bo_turn_sec: float = 280.0,
 ) -> dict[str, Any]:
-    """Runs VAD + LID across the full audio and groups segments into natural speaker turns."""
+    """Runs MPS Pyannote VAD + fast two-tier int8 LID and groups segments into speaker turns."""
     raw_vad = run_vad_segments(
         audio,
-        zh_model.vad_model,
+        vad_model,
         chunk_size=8,
         vad_onset=0.45,
         vad_offset=0.30,
     )
-    vad_segments = split_vad_on_lang_shift(
-        zh_model,
-        audio,
-        raw_vad,
-        min_split_sec=6.0,
-        sub_win_sec=3.0,
-        sub_hop_sec=1.5,
-    )
-    lid_blocks = build_lid_blocks(vad_segments, min_lid_sec=1.8, max_gap=0.3, max_block_sec=8.0)
-    seg_lang = ["other"] * len(vad_segments)
-    seg_conf = [0.0] * len(vad_segments)
 
-    for block in lid_blocks:
-        lang, conf, _ = detect_block_language_zh_bo(zh_model, audio, block["start"], block["end"])
-        for idx in block["idxs"]:
-            seg_lang[idx] = lang
-            seg_conf[idx] = conf
+    # Step 1: Fast coarse pass over merged VAD blocks (<=8.4s so each block is a single encoder pass)
+    coarse_blocks = build_lid_blocks(raw_vad, min_lid_sec=2.2, max_gap=0.45, max_block_sec=8.4)
+    raw_lang = ["other"] * len(raw_vad)
+    raw_conf = [0.0] * len(raw_vad)
+    for blk in coarse_blocks:
+        s1, s2 = int(blk["start"] * SAMPLE_RATE), int(blk["end"] * SAMPLE_RATE)
+        chunk = audio[s1:s2]
+        if len(chunk) < int(0.3 * SAMPLE_RATE):
+            lang, conf = "other", 0.0
+        else:
+            lang, conf = detect_hybrid_zh_bo(lid_fast, lid_verifier, chunk)
+        for idx in blk["idxs"]:
+            raw_lang[idx] = lang
+            raw_conf[idx] = conf
+
+    # Step 2: Transition-aware mid-segment split ONLY on >=6s segments adjacent to a BO<->ZH boundary
+    vad_segments: list[dict[str, float]] = []
+    seg_lang: list[str] = []
+    seg_conf: list[float] = []
+
+    for i, seg in enumerate(raw_vad):
+        st, ed = float(seg["start"]), float(seg["end"])
+        dur = ed - st
+        prev_l = raw_lang[i - 1] if i > 0 else raw_lang[i]
+        next_l = raw_lang[i + 1] if (i + 1) < len(raw_vad) else raw_lang[i]
+        need_split_check = dur >= 6.0 and (prev_l != raw_lang[i] or next_l != raw_lang[i])
+        if not need_split_check:
+            vad_segments.append({"start": st, "end": ed})
+            seg_lang.append(raw_lang[i])
+            seg_conf.append(raw_conf[i])
+            continue
+
+        mid = 0.5 * (st + ed)
+        l1, c1 = detect_hybrid_zh_bo(lid_fast, lid_verifier, audio[int(st * SAMPLE_RATE) : int(mid * SAMPLE_RATE)])
+        l2, c2 = detect_hybrid_zh_bo(lid_fast, lid_verifier, audio[int(mid * SAMPLE_RATE) : int(ed * SAMPLE_RATE)])
+        if l1 == l2 and l1 in {"bo", "zh"}:
+            vad_segments.append({"start": st, "end": ed})
+            seg_lang.append(l1)
+            seg_conf.append(0.5 * (c1 + c2))
+            continue
+
+        sub_labels = []
+        cur = st
+        while cur + 3.0 <= ed + 1e-4:
+            c_st, c_ed = cur, min(cur + 3.0, ed)
+            sl, sc = detect_hybrid_zh_bo(lid_fast, None, audio[int(c_st * SAMPLE_RATE) : int(c_ed * SAMPLE_RATE)])
+            sub_labels.append({"start": c_st, "end": c_ed, "lang": sl, "conf": sc})
+            cur += 1.5
+
+        split_pts = [
+            0.5 * (sub_labels[k]["end"] + sub_labels[k + 1]["start"])
+            for k in range(len(sub_labels) - 1)
+            if sub_labels[k]["lang"] != sub_labels[k + 1]["lang"]
+        ]
+        cur_st = st
+        for pt in split_pts:
+            if pt - cur_st >= 1.0 and ed - pt >= 1.0:
+                dl, dc = detect_hybrid_zh_bo(lid_fast, lid_verifier, audio[int(cur_st * SAMPLE_RATE) : int(pt * SAMPLE_RATE)])
+                vad_segments.append({"start": cur_st, "end": pt})
+                seg_lang.append(dl)
+                seg_conf.append(dc)
+                cur_st = pt
+        dl, dc = detect_hybrid_zh_bo(lid_fast, lid_verifier, audio[int(cur_st * SAMPLE_RATE) : int(ed * SAMPLE_RATE)])
+        vad_segments.append({"start": cur_st, "end": ed})
+        seg_lang.append(dl)
+        seg_conf.append(dc)
 
     seg_lang = smooth_langs_binary(
         seg_lang,
@@ -684,21 +744,21 @@ def _run_turn_aware_pipeline(
     audio_duration_sec = len(audio) / float(SAMPLE_RATE)
 
     models: dict[str, Any] | None = None
-    need_pass1 = force_reprocess or (not pass2_only) or (not timeline_cache.exists())
+    vad_lid_bundle: dict[str, Any] | None = None
+    zh_initial_prompt = build_zh_anchor_initial_prompt(resolved_ref)
 
     if timeline_cache.exists() and not force_reprocess:
         print(f"[2/5] Loaded cached global VAD/LID timeline from {timeline_cache.name}")
         global_data = load_json(timeline_cache)
     else:
-        print("[2/5] Loading models and building global VAD/LID speaker turns...")
-        models = load_all_models(
-            device=target_device,
-            compute_type=compute_type,
-            use_mps_for_bo=(target_device == "mps"),
-            transcribe_zh=transcribe_zh,
-            load_zh_anchor=use_zh_anchor,
+        print("[2/5] Running MPS Pyannote VAD + fast two-tier int8 LID speaker turn detection...")
+        vad_lid_bundle = load_vad_and_lid_models(target_device)
+        global_data = _detect_global_vad_and_turns(
+            audio=audio,
+            vad_model=vad_lid_bundle["vad_model"],
+            lid_fast=vad_lid_bundle["lid_fast"],
+            lid_verifier=vad_lid_bundle["lid_verifier"],
         )
-        global_data = _detect_global_vad_and_turns(audio, models["asr_models"]["zh"])
         save_json(timeline_cache, global_data)
 
     timeline_rows = global_data["timeline_rows"]
@@ -718,13 +778,14 @@ def _run_turn_aware_pipeline(
 
     if missing_pass1:
         if models is None:
-            print("[2b/5] Loading local ASR models for missing Pass 1 turns...")
+            print("[2b/5] Loading local ASR models for Pass 1 transcription...")
             models = load_all_models(
                 device=target_device,
                 compute_type=compute_type,
                 use_mps_for_bo=(target_device == "mps"),
                 transcribe_zh=transcribe_zh,
                 load_zh_anchor=use_zh_anchor,
+                existing_vad_lid=vad_lid_bundle,
             )
         asr_models = models["asr_models"]
         align_models = models["align_models"]
@@ -746,6 +807,7 @@ def _run_turn_aware_pipeline(
                         asr_models,
                         align_models,
                         target_device,
+                        initial_prompt=zh_initial_prompt,
                     )
                     for r in zh_rows:
                         r["chunk_index"] = t_idx
@@ -754,7 +816,11 @@ def _run_turn_aware_pipeline(
                     zh_anchor = " ".join((r.get("text_zh") or "").strip() for r in zh_rows).strip()
                 elif use_zh_anchor:
                     s1, s2 = int(t["start"] * SAMPLE_RATE), int(t["end"] * SAMPLE_RATE)
-                    zh_anchor = transcribe_zh_anchor_text(zh_anchor_model, audio[s1:s2])
+                    zh_anchor = transcribe_zh_anchor_text(
+                        zh_anchor_model,
+                        audio[s1:s2],
+                        initial_prompt=zh_initial_prompt,
+                    )
 
                 p1_data = {
                     "turn_index": t_idx,
@@ -997,7 +1063,7 @@ def run_pipeline(
     audio_file: str | Path,
     output_dir: str | Path | None = None,
     mode: str = "bo_only",
-    lamrim_page: str | None = "1",
+    lamrim_page: str | None = None,
     reference_text: str | None = None,
     device: str | None = None,
     chunk_duration_min: int = 5,
@@ -1018,7 +1084,10 @@ def run_pipeline(
     compute_type = get_default_compute_type(target_device)
     transcribe_zh = mode.lower() == "bilingual"
 
-    resolved_ref = resolve_lamrim_reference(reference_text if reference_text is not None else lamrim_page)
+    resolved_ref = resolve_lamrim_reference(
+        reference_text if reference_text is not None else lamrim_page,
+        audio_path=audio_path,
+    )
     v_cfg = vertex_config or get_vertex_config()
 
     print(f"==================================================")

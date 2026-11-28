@@ -102,14 +102,82 @@ def run_vad_segments(
 
 
 def _lang_probs(pipeline: Any, chunk: np.ndarray) -> list[tuple[str, float]]:
-    n_mels = pipeline.model.feat_kwargs.get("feature_size") or 80
-    mel = log_mel_spectrogram(
-        chunk[:N_SAMPLES],
-        n_mels=n_mels,
-        padding=max(0, N_SAMPLES - len(chunk)),
-    )
-    enc = pipeline.model.encode(mel)
-    return [(tok[2:-2], float(p)) for tok, p in pipeline.model.model.detect_language(enc)[0]]
+    fw_model = pipeline if hasattr(pipeline, "encode") else getattr(pipeline, "model", pipeline)
+    feat_ext = getattr(fw_model, "feature_extractor", None)
+    if callable(feat_ext):
+        mel = feat_ext(chunk[:N_SAMPLES])
+        max_frames = int(getattr(feat_ext, "nb_max_frames", 3000))
+        if mel.shape[-1] > max_frames:
+            mel = mel[..., :max_frames]
+        elif mel.shape[-1] < max_frames:
+            mel = np.pad(mel, ((0, 0), (0, max_frames - mel.shape[-1])))
+    else:
+        feat_kwargs = getattr(fw_model, "feat_kwargs", None) or {}
+        n_mels = feat_kwargs.get("feature_size") or getattr(feat_ext, "feature_size", None) or 80
+        mel = log_mel_spectrogram(
+            chunk[:N_SAMPLES],
+            n_mels=int(n_mels),
+            padding=max(0, N_SAMPLES - len(chunk)),
+        )
+        if hasattr(mel, "numpy"):
+            mel = mel.numpy()
+    enc = fw_model.encode(mel)
+    inner_ct2 = getattr(fw_model, "model", fw_model)
+    return [(tok[2:-2], float(p)) for tok, p in inner_ct2.detect_language(enc)[0]]
+
+
+def _fast_lid_votes(
+    lid_model: Any,
+    chunk: np.ndarray,
+    zh_low_th: float = 0.97,
+    other_min_th: float = 0.03,
+) -> tuple[str, float, float, float]:
+    """Representative 1-to-3 window LID pass avoiding redundant 2s overlapping STFT/encoder hops."""
+    if len(chunk) < int(0.35 * SAMPLE_RATE):
+        return "other", 0.0, 0.0, 0.0
+    if len(chunk) <= int(8.5 * SAMPLE_RATE):
+        subs = [chunk]
+    else:
+        w = int(4.5 * SAMPLE_RATE)
+        mid = len(chunk) // 2
+        subs = [chunk[:w], chunk[max(0, mid - w // 2) : min(len(chunk), mid + w // 2)], chunk[-w:]]
+
+    votes = {"zh": 0.0, "bo": 0.0, "other": 0.0}
+    for sub in subs:
+        if len(sub) < int(0.35 * SAMPLE_RATE):
+            continue
+        for lang, prob in _lang_probs(lid_model, sub):
+            if lang.startswith("zh"):
+                votes["zh"] += prob
+            elif lang.startswith("bo"):
+                votes["bo"] += prob
+            else:
+                votes["other"] += prob
+
+    total = votes["zh"] + votes["bo"] + votes["other"]
+    if total <= 0:
+        return "other", 0.0, 0.0, 0.0
+    zh_r = votes["zh"] / total
+    bo_r = votes["bo"] / total
+    other_r = votes["other"] / total
+    if bo_r >= 0.02 or (zh_r < zh_low_th and (other_r + bo_r) >= other_min_th):
+        return "bo", max(bo_r, 1.0 - zh_r), bo_r, zh_r
+    if bo_r >= zh_r:
+        return "bo", bo_r, bo_r, zh_r
+    return "zh", zh_r, bo_r, zh_r
+
+
+def detect_hybrid_zh_bo(
+    lid_fast: Any,
+    lid_verifier: Any | None,
+    chunk: np.ndarray,
+) -> tuple[str, float]:
+    """Two-tier int8 LID: fast base model for clear speech, escalating borderline chunks to v3-turbo."""
+    lang, conf, bo_r, zh_r = _fast_lid_votes(lid_fast, chunk)
+    if lid_verifier is not None and lid_verifier is not lid_fast:
+        if 0.90 <= zh_r < 0.975 and bo_r < 0.02:
+            lang, conf, _, _ = _fast_lid_votes(lid_verifier, chunk)
+    return lang, conf
 
 
 def detect_zh_bo(

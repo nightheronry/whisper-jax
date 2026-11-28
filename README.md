@@ -6,11 +6,12 @@ A production-grade, modular Python pipeline for transcribing Lhasa-dialect Tibet
 
 ## Key Highlights
 
-- **Dual-Acoustic ModelFusion**: Combines OpenPecha's fine-tuned Whisper (`openpecha/op-whisper_small-ft-v2`) and 1.28GB Wav2Vec2 CTC acoustic model (`openpecha/op-wav2vec2-ft-v17`) with a 259MB 3-gram BoKenlm syllable language model (`openpecha/BoKenlm-syl-v0.4`).
+- **Dual-Acoustic ModelFusion + Binary Dharma KenLM**: Combines OpenPecha's fine-tuned Whisper (`openpecha/op-whisper_small-ft-v2`) and 1.28GB Wav2Vec2 CTC acoustic model (`openpecha/op-wav2vec2-ft-v17`) with a Dharma-adapted binary 3-gram KenLM trie (`bokenlm_dharma_syl_3gram.bin`, interpolated with local Tibetan Dharma lecture transcripts + canonical glossary terms for sub-second loading and improved Tibetan orthography).
 - **Hallucination Elimination**: Frame-synchronous CTC syllable counts dynamically truncate autoregressive Whisper hallucinations during zero-padded silence windows.
 - **Smart Breath-Pause Slicing**: Automatically finds minimum RMS energy regions (80ms windows) to slice audio naturally between sentences without cutting spoken syllables in half.
-- **High-Recall Tibetan/Chinese Language Identification (LID)**: Automatically separates the Tibetan Geshe's speech from the on-site Mandarin Chinese interpreter.
-- **Pass 2 Orthography Restoration & Translation**: Uses Gemini 3.1 Pro (via Vertex AI) to cross-reference acoustic transcripts against *Lamrim Chenmo* doctrinal glossaries, restore colloquial Lhasa phonetic spellings to standard classical Tibetan orthography, and generate fluent Traditional Chinese translations.
+- **MPS-Accelerated VAD + Two-Tier `int8` Hybrid LID**: Runs Pyannote VAD on Apple Silicon `mps` GPU + two-tier CTranslate2 `int8` language identification (`faster-whisper-base` + `Breeze-ASR-25` borderline verification) for ~17x faster speaker-turn segmentation with high Tibetan recall.
+- **Local Scripture RAG & Auto-Inference**: Automatically infers scripture page spans from audio filenames (e.g. `900609a_P015.mp3`, `910928B_p081.mp3`, `修心日光--15-p10-3~p10-5.mp3`) and retrieves matching passages from all 24 Juans of Ven. Fazun's *Lamrim Chenmo* (`CBETA B0067`, pages `1..560`) and bilingual *Lojong Sunlight* sections.
+- **Breeze-ASR-25 Mandarin Interpreter Anchor + Pass 2/3 Gemini Verification**: Uses MediaTek's Taiwanese-Mandarin-specialized `Breeze-ASR-25` (`phate334/Breeze-ASR-25-int8-CT2`) with dynamic Traditional Chinese Dharma prompts (`s2tw`) to transcribe on-site Mandarin interpretation (87.9% Buddhist term hit rate in empirical benchmarks), paired with audio-grounded Gemini Pass 2 translation and Pass 3 full-lecture doctrinal/polarity audit.
 - **Multi-Format Export**: Generates `bilingual_transcript.csv`, `bilingual_transcript.json` (compatible with `buddhistAI-translation`), `.srt` (subtitles), `.rtf` (formatted reading documents), and `speech_lang_timeline.csv`.
 
 ---
@@ -174,16 +175,19 @@ All outputs are saved to the designated output folder (defaults to `<audio_stem>
 
 ```mermaid
 flowchart TD
-    Audio["Long MP3 Audio"] --> VAD["Global Pyannote VAD + LID + Island Smoothing"]
+    Audio["Long MP3 Audio"] --> VAD["MPS Pyannote VAD + Two-Tier int8 LID + Island Smoothing"]
+    Audio --> RAG["Local 24-Juan Lamrim & Lojong Scripture RAG (Auto-Inferred)"]
     VAD --> Turns["Turn-Aware Pairing (BO Geshe Turn + Paired ZH Interpreter Turn)"]
     Turns --> PauseCut["Smart Pause Slicing (~9s)"]
     PauseCut --> Whisper["OpenPecha Whisper Small (MPS/CUDA)"]
-    PauseCut --> CTC["Wav2Vec2 CTC + BoKenlm 3-gram (Beam + Greedy)"]
-    Turns --> ZHAnchor["Fast Local Mandarin Anchor (faster-whisper-base int8)"]
+    PauseCut --> CTC["Wav2Vec2 CTC + Dharma Binary BoKenlm 3-gram (Beam + Greedy)"]
+    Turns --> ZHAnchor["Dharma-Prompted Mandarin Anchor (MediaTek Breeze-ASR-25 int8)"]
     CTC --> Pass1["Pass 1 Raw Acoustic Checkpoints"]
     Whisper --> Pass1
-    Pass1 --> Gemini["Pass 2: Audio-Grounded Turn Gemini 3.1 Pro + ZH Anchor + Lamrim Glossary"]
+    Pass1 --> Gemini["Pass 2: Audio-Grounded Turn Gemini + ZH Anchor + Scripture RAG"]
     ZHAnchor --> Gemini
+    RAG --> ZHAnchor
+    RAG --> Gemini
     Turns --> Gemini
     Gemini --> Audit["Pass 3: Full-Lecture Doctrinal & Polarity Audit + Targeted Audio Re-listen"]
     Audit --> Exporters["Export: CSV, JSON, SRT, RTF + diagnostic_report.json"]
@@ -194,19 +198,22 @@ flowchart TD
 ## Repository Structure
 
 ```
-├── transcribe.py          # Main CLI entry point
-├── setup_models.py        # Automated environment & model download script
-├── requirements.txt       # Python package dependencies
-├── environment.yml        # Conda environment definition
+├── transcribe.py                 # Main CLI entry point
+├── setup_models.py               # Automated environment & model download script
+├── scripts/
+│   └── build_dharma_kenlm.py     # Interpolates Dharma corpus & compiles binary KenLM .bin
+├── requirements.txt              # Python package dependencies
+├── environment.yml               # Conda environment definition
 ├── src/
 │   ├── __init__.py
-│   ├── compat.py          # macOS OpenMP & dynamic liblzma preloaders
-│   ├── config.py          # Device auto-detection, model paths & Lamrim presets
-│   ├── audio.py           # ffmpeg slicing, VAD, LID & pause-based chunking
-│   ├── models.py          # Whisper MPS pipeline, Wav2Vec2 CTC & BoKenlm decoder
-│   ├── vertex_service.py  # Gemini Pass 2 orthography restoration & translation
-│   ├── exporters.py       # Exporters for CSV, JSON, SRT, and RTF
-│   └── pipeline.py        # Batch coordinator and checkpoint manager
-├── .cache/                # Cached KenLM models & tokenizers
-└── vad.ipynb              # Legacy reference notebook
+│   ├── compat.py                 # macOS OpenMP & dynamic liblzma preloaders
+│   ├── config.py                 # Device auto-detection, model paths & Lamrim presets
+│   ├── scripture_rag.py          # 24-Juan Lamrim CBETA RAG, Lojong sections & filename inference
+│   ├── audio.py                  # ffmpeg slicing, MPS VAD, two-tier int8 LID & pause chunking
+│   ├── models.py                 # Whisper MPS pipeline, Wav2Vec2 CTC, binary KenLM & ZH anchor
+│   ├── vertex_service.py         # Gemini Pass 2 translation & Pass 3 doctrinal/polarity audit
+│   ├── exporters.py              # Exporters for CSV, JSON, SRT, and RTF
+│   └── pipeline.py               # Turn-aware coordinator and checkpoint manager
+├── .cache/                       # Binary KenLM (.bin), 24-Juan scripture index & tokenizers
+└── vad.ipynb                     # Legacy reference notebook
 ```

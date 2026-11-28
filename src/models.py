@@ -13,7 +13,10 @@ from src.compat import preload_liblzma
 from src.config import (
     BO_ALIGN_MODEL,
     BO_KENLM_ARPA_PATH,
+    BO_KENLM_BIN_PATH,
+    BO_KENLM_FALLBACK_BIN_PATH,
     BO_MPS_WHISPER_MODEL,
+    FAST_LID_MODEL,
     SAMPLE_RATE,
     ZH_ALIGN_MODEL,
     ZH_ANCHOR_MODEL,
@@ -36,7 +39,15 @@ class MPSWhisperPipeline:
         self.device = device
         self.batch_size = batch_size
         self._gen_fn = GenerationMixin.generate
-        self.processor = WhisperProcessor.from_pretrained(model_id)
+        try:
+            self.processor = WhisperProcessor.from_pretrained(model_id)
+        except TypeError:
+            from transformers import WhisperFeatureExtractor, WhisperTokenizer
+
+            self.processor = WhisperProcessor(
+                WhisperFeatureExtractor.from_pretrained(model_id),
+                WhisperTokenizer.from_pretrained(model_id),
+            )
         self.model = WhisperForConditionalGeneration.from_pretrained(
             model_id,
             torch_dtype=torch.float32,
@@ -111,18 +122,42 @@ def load_unigram_set_from_arpa(arpa_path: str | Path) -> set[str]:
     return unigrams
 
 
+def _resolve_default_kenlm_path() -> Path:
+    for candidate in (BO_KENLM_BIN_PATH, BO_KENLM_FALLBACK_BIN_PATH, BO_KENLM_ARPA_PATH):
+        if Path(candidate).exists():
+            return Path(candidate)
+    return Path(BO_KENLM_ARPA_PATH)
+
+
+def _load_unigrams_for_lm(lm_path: Path) -> set[str]:
+    companion = lm_path.with_suffix(".unigrams.txt")
+    if companion.exists():
+        return {line.strip() for line in companion.read_text(encoding="utf-8").splitlines() if line.strip()}
+    if lm_path.suffix == ".arpa" and lm_path.exists():
+        return load_unigram_set_from_arpa(lm_path)
+    arpa_fallback = Path(BO_KENLM_ARPA_PATH)
+    if arpa_fallback.with_suffix(".unigrams.txt").exists():
+        return {
+            line.strip()
+            for line in arpa_fallback.with_suffix(".unigrams.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+    if arpa_fallback.exists():
+        return load_unigram_set_from_arpa(arpa_fallback)
+    return set()
+
+
 def get_or_build_bo_ctc_decoder(bo_align_tuple: Any, arpa_path: str | Path | None = None) -> Any:
-    """Builds and caches pyctcdecode + BoKenlm-syl-v0.4 beam search decoder."""
+    """Builds and caches pyctcdecode + binary Dharma BoKenlm beam search decoder."""
     if not bo_align_tuple:
         return None
-    if arpa_path is None:
-        arpa_path = BO_KENLM_ARPA_PATH
+    lm_path = Path(arpa_path) if arpa_path is not None else _resolve_default_kenlm_path()
 
-    arpa_str = str(Path(arpa_path).resolve())
-    if not os.path.exists(arpa_str):
+    lm_str = str(lm_path.resolve())
+    if not os.path.exists(lm_str):
         return None
-    if arpa_str in _BO_CTC_BEAM_DECODER_CACHE:
-        return _BO_CTC_BEAM_DECODER_CACHE[arpa_str]
+    if lm_str in _BO_CTC_BEAM_DECODER_CACHE:
+        return _BO_CTC_BEAM_DECODER_CACHE[lm_str]
 
     from pyctcdecode import build_ctcdecoder
 
@@ -136,17 +171,17 @@ def get_or_build_bo_ctc_decoder(bo_align_tuple: Any, arpa_path: str | Path | Non
             labels[int(ch)] = str(idx)
 
     valid_chars = {c for c in labels if len(c) == 1 and c != " "}
-    raw_unigrams = load_unigram_set_from_arpa(arpa_str)
+    raw_unigrams = _load_unigrams_for_lm(lm_path)
     clean_unigrams = [u for u in raw_unigrams if u and all(c in valid_chars for c in u)]
 
     decoder = build_ctcdecoder(
         labels=labels,
-        kenlm_model_path=arpa_str,
-        unigrams=clean_unigrams,
+        kenlm_model_path=lm_str,
+        unigrams=clean_unigrams or None,
         alpha=0.5,
         beta=1.0,
     )
-    _BO_CTC_BEAM_DECODER_CACHE[arpa_str] = decoder
+    _BO_CTC_BEAM_DECODER_CACHE[lm_str] = decoder
     return decoder
 
 
@@ -248,8 +283,29 @@ def decode_wav2vec2_ctc_beam(
     return beam_txt or greedy_txt
 
 
-def transcribe_zh_anchor_text(zh_anchor_model: Any, audio_chunk: np.ndarray) -> str:
-    """Fast Mandarin transcription for interpreter disambiguation anchor (no alignment needed)."""
+_S2T_CONVERTER: Any = None
+
+
+def _to_traditional_zh(text: str) -> str:
+    global _S2T_CONVERTER
+    if not text:
+        return ""
+    try:
+        if _S2T_CONVERTER is None:
+            import opencc
+
+            _S2T_CONVERTER = opencc.OpenCC("s2tw")
+        return _S2T_CONVERTER.convert(text)
+    except Exception:
+        return text
+
+
+def transcribe_zh_anchor_text(
+    zh_anchor_model: Any,
+    audio_chunk: np.ndarray,
+    initial_prompt: str | None = None,
+) -> str:
+    """Mandarin transcription for interpreter disambiguation anchor with Dharma prompt & Traditional output."""
     if zh_anchor_model is None or len(audio_chunk) < int(0.4 * SAMPLE_RATE):
         return ""
     try:
@@ -260,16 +316,45 @@ def transcribe_zh_anchor_text(zh_anchor_model: Any, audio_chunk: np.ndarray) -> 
             if isinstance(zh_anchor_model, WhisperModel)
             else getattr(zh_anchor_model, "model", zh_anchor_model)
         )
-        segs, _ = fw_model.transcribe(
-            audio_chunk,
-            language="zh",
-            beam_size=1,
-            condition_on_previous_text=False,
-        )
-        return " ".join((s.text or "").strip() for s in segs).strip()
+        kwargs: dict[str, Any] = {
+            "language": "zh",
+            "beam_size": 1,
+            "condition_on_previous_text": False,
+            "vad_filter": True,
+        }
+        if initial_prompt and initial_prompt.strip():
+            kwargs["initial_prompt"] = initial_prompt.strip()
+        segs, _ = fw_model.transcribe(audio_chunk, **kwargs)
+        raw = " ".join((s.text or "").strip() for s in segs).strip()
+        return _to_traditional_zh(raw)
     except Exception as e:
         print(f"[WARN] zh_anchor transcription failed: {e}")
         return ""
+
+
+def load_vad_and_lid_models(device: str) -> dict[str, Any]:
+    """Loads MPS-accelerated Pyannote VAD + fast two-tier int8 LID models (~4x less RAM, ~20x faster)."""
+    from faster_whisper import WhisperModel
+    from whisperx.vads import Pyannote
+
+    vad_dev = (
+        torch.device("mps")
+        if (device == "mps" and torch.backends.mps.is_available())
+        else (torch.device("cuda") if (device == "cuda" and torch.cuda.is_available()) else torch.device("cpu"))
+    )
+    vad_model = Pyannote(vad_dev, use_auth_token=None, model_fp=None, vad_onset=0.45, vad_offset=0.30)
+
+    ct_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    ct_type = "float16" if ct_dev == "cuda" else "int8"
+    cpu_threads = max(4, min(8, os.cpu_count() or 8))
+
+    lid_fast = WhisperModel(FAST_LID_MODEL, device=ct_dev, compute_type=ct_type, cpu_threads=cpu_threads)
+    lid_verifier = WhisperModel(ZH_ANCHOR_MODEL, device=ct_dev, compute_type=ct_type, cpu_threads=cpu_threads)
+    return {
+        "vad_model": vad_model,
+        "lid_fast": lid_fast,
+        "lid_verifier": lid_verifier,
+    }
 
 
 def load_all_models(
@@ -278,30 +363,50 @@ def load_all_models(
     transcribe_zh: bool = False,
     use_mps_for_bo: bool = True,
     load_zh_anchor: bool = True,
+    existing_vad_lid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Loads and returns all requested ASR, Alignment, and VAD models."""
+    """Loads and returns all requested ASR, Alignment, LID, and VAD models."""
     print(f"Loading models on device={device} (compute_type={compute_type})...")
 
-    # 1. Chinese ASR (always used for LID, and for ASR if transcribe_zh=True)
-    zh_model = whisperx.load_model(
-        ZH_ASR_MODEL,
-        device if device != "mps" else "cpu",
-        compute_type=compute_type if device != "mps" else "float32",
-        language="zh",
-    )
-    asr_models: dict[str, Any] = {"zh": zh_model}
+    asr_models: dict[str, Any] = {}
+    ct_dev = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+    ct_type = "float16" if ct_dev == "cuda" else "int8"
+    cpu_threads = max(4, min(8, os.cpu_count() or 8))
 
-    # 1b. Fast Chinese Anchor model for bo_only interpreter disambiguation (30x realtime on CPU int8)
-    if load_zh_anchor and not transcribe_zh:
-        try:
+    # 1. Mandarin models: reuse already-loaded int8 CTranslate2 instance when possible
+    zh_model = None
+    if existing_vad_lid:
+        asr_models["lid_fast"] = existing_vad_lid.get("lid_fast")
+        asr_models["lid_verifier"] = existing_vad_lid.get("lid_verifier")
+        vad_model = existing_vad_lid.get("vad_model")
+    else:
+        vad_model = None
+
+    if transcribe_zh:
+        if asr_models.get("lid_verifier") is not None and ZH_ASR_MODEL == ZH_ANCHOR_MODEL:
+            zh_model = asr_models["lid_verifier"]
+        else:
             from faster_whisper import WhisperModel
 
-            anchor_dev = device if device == "cuda" else "cpu"
-            anchor_ct = "float16" if device == "cuda" else "int8"
-            asr_models["zh_anchor"] = WhisperModel(ZH_ANCHOR_MODEL, device=anchor_dev, compute_type=anchor_ct)
-        except Exception as e:
-            print(f"[WARN] Fast zh_anchor model ({ZH_ANCHOR_MODEL}) unavailable ({e}); falling back to zh_model.")
-            asr_models["zh_anchor"] = zh_model
+            zh_model = WhisperModel(ZH_ASR_MODEL, device=ct_dev, compute_type=ct_type, cpu_threads=cpu_threads)
+        asr_models["zh"] = zh_model
+
+    if load_zh_anchor and not transcribe_zh:
+        if asr_models.get("lid_verifier") is not None:
+            asr_models["zh_anchor"] = asr_models["lid_verifier"]
+        else:
+            try:
+                from faster_whisper import WhisperModel
+
+                asr_models["zh_anchor"] = WhisperModel(
+                    ZH_ANCHOR_MODEL, device=ct_dev, compute_type=ct_type, cpu_threads=cpu_threads
+                )
+            except Exception as e:
+                print(f"[WARN] Mandarin anchor model ({ZH_ANCHOR_MODEL}) unavailable ({e}).")
+
+    if asr_models.get("zh") is None:
+        # Provide fallback handle for legacy callers expecting asr_models["zh"]
+        asr_models["zh"] = asr_models.get("zh_anchor") or asr_models.get("lid_fast")
 
     # 2. Tibetan ASR
     if use_mps_for_bo and device == "mps":
@@ -319,7 +424,7 @@ def load_all_models(
     align_models = {"zh": None, "bo": None}
     if transcribe_zh:
         try:
-            align_models["zh"] = whisperx.load_align_model("zh", device if device != "mps" else "cpu", model_name=ZH_ALIGN_MODEL)
+            align_models["zh"] = whisperx.load_align_model("zh", ct_dev, model_name=ZH_ALIGN_MODEL)
         except Exception as e:
             print(f"[WARN] Chinese align model failed: {e}")
 
@@ -329,8 +434,16 @@ def load_all_models(
     except Exception as e:
         print(f"[WARN] Tibetan align model failed: {e}")
 
-    # 4. VAD model (already initialized within zh_model pipeline)
-    vad_model = getattr(zh_model, "vad_model", None)
+    # 4. Ensure VAD model is available on MPS/CUDA/CPU
+    if vad_model is None:
+        from whisperx.vads import Pyannote
+
+        vad_dev = (
+            torch.device("mps")
+            if (device == "mps" and torch.backends.mps.is_available())
+            else (torch.device("cuda") if (device == "cuda" and torch.cuda.is_available()) else torch.device("cpu"))
+        )
+        vad_model = Pyannote(vad_dev, use_auth_token=None, model_fp=None, vad_onset=0.45, vad_offset=0.30)
 
     return {
         "asr_models": asr_models,
