@@ -769,3 +769,118 @@ Segments to Verify:
                 )
 
     return audit_records
+
+
+ZH_POLISH_SCHEMA: dict[str, Any] = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "index": {
+                "type": "INTEGER",
+                "description": "The 0-based index of the Mandarin segment in this batch.",
+            },
+            "polished_zh": {
+                "type": "STRING",
+                "description": "Mandarin interpreter transcript with ASR homophone errors fixed and natural Traditional Chinese punctuation.",
+            },
+        },
+        "required": ["index", "polished_zh"],
+    },
+}
+
+
+def polish_zh_interpreter_rows(
+    zh_rows: list[dict[str, Any]],
+    bo_rows: list[dict[str, Any]],
+    reference_text: str = "",
+    config: dict[str, Any] | None = None,
+    batch_size: int = 90,
+    token_tracker: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    """Fixes ASR homophone typos and restores punctuation for on-site Mandarin interpreter rows."""
+    if not zh_rows:
+        return zh_rows
+    cfg = config or get_vertex_config()
+    if not cfg.get("enabled", True):
+        return zh_rows
+
+    try:
+        client = get_vertex_client(
+            cfg.get("project", ""),
+            cfg.get("location", "global"),
+            cfg.get("api_key", ""),
+        )
+    except Exception as e:
+        print(f"[WARN] Skipping Mandarin interpreter polish ({e})")
+        return zh_rows
+
+    model_name = cfg.get("model_name", "gemini-3.1-pro-preview")
+    max_out = int(cfg.get("max_output_tokens", 65535))
+
+    for b_start in range(0, len(zh_rows), batch_size):
+        batch = zh_rows[b_start : b_start + batch_size]
+        win_st = float(batch[0]["start"]) - 180.0
+        win_ed = float(batch[-1]["end"]) + 60.0
+        nearby_bo = [
+            f"- ({r['start']:.1f}-{r['end']:.1f}s) 格西開示中譯：{r.get('text_zh', '')}"
+            for r in bo_rows
+            if win_st <= float(r["start"]) <= win_ed and (r.get("text_zh") or "").strip()
+        ]
+        bo_ctx = "\n".join(nearby_bo[:40]) if nearby_bo else "（無鄰近格西譯文）"
+        payload = [
+            {
+                "index": idx,
+                "time": f"{r['start']:.1f}-{r['end']:.1f}s",
+                "raw_asr_zh": (r.get("text_zh") or r.get("text") or "").strip(),
+            }
+            for idx, r in enumerate(batch)
+        ]
+
+        prompt = f"""你是台灣藏傳佛教講經現場中文口譯逐字稿校對專家。
+以下是語音辨識模型（Breeze-ASR-25）對「現場中文口譯員」語音所轉寫的初稿。請根據「本堂課法本經文參考」與「前後相鄰格西藏語開示中譯」，對每一筆 `raw_asr_zh` 進行**忠實校對**：
+
+### 嚴格校對原則：
+1. **100% 保留口譯員原話與口語語氣**：必須保留現場口譯員實際說出的句式、口語連接詞（如「那」、「所以說」、「對不對」）與補充說明，**嚴禁改寫成書面文言，也嚴禁刪減或合併句子**。
+2. **修正語音辨識同音錯字與專有名詞**：修正佛學名相、經論名、祖師名與一般同音別字（例如：`隻有→只有`、`葛西→格西`、`根本科範→根本科判`、`結定乘→決定勝`、`瞻部洲→贍部洲`、`俱盧`、`迦尼迦書`、`吉祥勝逝友` 等）。
+3. **補齊自然台灣繁體中文標點符號**：為無標點或空白分隔的口語句子加上自然的 `，。？！「」、《》` 標點，全部使用台灣正體字。
+4. 輸出陣列長度與 `index` 必須與輸入完全一對一對齊。
+
+### 本堂課法本經文參考：
+{reference_text[:3500] if reference_text else "（無）"}
+
+### 相鄰格西藏語開示內容參考（供核對專有名詞與語境）：
+{bo_ctx}
+
+### 待校對現場中文口譯初稿（JSON）：
+{json.dumps(payload, ensure_ascii=False, indent=2)}
+"""
+        try:
+            items = _call_vertex_json(
+                client=client,
+                model_name=model_name,
+                parts=[types.Part.from_text(text=prompt)],
+                schema=ZH_POLISH_SCHEMA,
+                thinking_level="LOW",
+                max_output_tokens=max_out,
+                cfg=cfg,
+                label=f"Pass 2B ZH Polish ({b_start}..{b_start+len(batch)-1})",
+                token_tracker=token_tracker,
+            )
+            by_idx = {}
+            for pos, it in enumerate(items):
+                if isinstance(it, dict):
+                    try:
+                        k = int(it.get("index", pos))
+                    except (TypeError, ValueError):
+                        k = pos
+                    by_idx[k] = str(it.get("polished_zh") or "").strip()
+            for idx, r in enumerate(batch):
+                polished = by_idx.get(idx, "")
+                if polished:
+                    r["text_zh"] = polished
+                    r["text"] = polished
+        except Exception as e:
+            print(f"[WARN] Pass 2B ZH Polish batch {b_start} failed ({e}); keeping raw ASR text.")
+
+    return zh_rows

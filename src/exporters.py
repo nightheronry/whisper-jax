@@ -243,7 +243,8 @@ def write_rtf_sections(sections: list[dict[str, Any]], path: str | Path) -> None
         r"\f0\fs24",
     ]
     for section in sections:
-        title = f"{sec_to_doc_time(section['start'])}-{sec_to_doc_time(section['end'])}"
+        speaker_tag = "【格西藏語開示】" if section["lang"] == "bo" else "【現場中文口譯】"
+        title = f"{sec_to_doc_time(section['start'])}-{sec_to_doc_time(section['end'])} {speaker_tag}"
         lines.append(rtf_escape(title) + r"\line")
         if section["lang"] == "bo":
             for idx, row in enumerate(section["rows"]):
@@ -256,14 +257,46 @@ def write_rtf_sections(sections: list[dict[str, Any]], path: str | Path) -> None
                 if idx != len(section["rows"]) - 1:
                     lines.append(r"\line")
         else:
-            for row in section["rows"]:
-                text_zh = (row.get("text_zh") or row.get("text") or "").strip()
-                if text_zh:
-                    lines.append(rtf_escape(text_zh) + r"\line")
+            zh_joined = merge_text_piece(
+                "",
+                " ".join((r.get("text_zh") or r.get("text") or "").strip() for r in section["rows"]),
+                "zh",
+            )
+            if zh_joined:
+                lines.append(rtf_escape(f"口譯：{zh_joined}") + r"\line")
         lines.append(r"\line\line")
     lines.append("}")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
+
+
+def write_markdown_sections(sections: list[dict[str, Any]], path: str | Path, title_name: str = "") -> None:
+    """Writes a clean human-readable Markdown document with interleaved Tibetan & Mandarin turns."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    md_lines = [f"# 完整中藏雙語逐字稿{f'：{title_name}' if title_name else ''}", ""]
+    for section in sections:
+        span = f"{sec_to_doc_time(section['start'])}–{sec_to_doc_time(section['end'])}"
+        if section["lang"] == "bo":
+            md_lines.append(f"### `{span}` 【格西藏語開示】")
+            md_lines.append("")
+            for row in section["rows"]:
+                t_bo = (row.get("text_bo") or "").strip()
+                t_zh = (row.get("text_zh") or "").strip()
+                r_span = f"{sec_to_doc_time(row['start'])}–{sec_to_doc_time(row['end'])}"
+                if t_bo:
+                    md_lines.append(f"- **({r_span}) 藏文**：{t_bo}")
+                if t_zh:
+                    md_lines.append(f"  **漢譯**：{t_zh}")
+            md_lines.append("")
+        else:
+            md_lines.append(f"### `{span}` 【現場中文口譯】")
+            md_lines.append("")
+            zh_text = "".join((r.get("text_zh") or r.get("text") or "").strip() for r in section["rows"]).strip()
+            if zh_text:
+                md_lines.append(f"> {zh_text}")
+            md_lines.append("")
+    path.write_text("\n".join(md_lines).strip() + "\n", encoding="utf-8")
 
 
 def build_unicode_transcript_rows(
@@ -288,7 +321,7 @@ def convert_rows_zh_to_traditional(
     rows: list[dict[str, Any]],
     zh_converter: opencc.OpenCC | None = None,
 ) -> list[dict[str, Any]]:
-    converter = zh_converter or opencc.OpenCC("s2t")
+    converter = zh_converter or opencc.OpenCC("s2tw")
     converted_rows = []
     for row in rows:
         item = row.copy()
@@ -399,5 +432,9 @@ def export_all_formats(
     rtf_path = out_dir / "bilingual_transcript.rtf"
     write_rtf_sections(rtf_sections, rtf_path)
     results["transcript_rtf"] = rtf_path
+
+    md_path = out_dir / "full_bilingual_transcript.md"
+    write_markdown_sections(rtf_sections, md_path, title_name=out_dir.name)
+    results["transcript_md"] = md_path
 
     return results

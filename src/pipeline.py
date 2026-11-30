@@ -49,6 +49,7 @@ from src.scripture_rag import build_zh_anchor_initial_prompt
 from src.vertex_service import (
     audit_and_refine_transcript,
     estimate_vertex_cost_ntd,
+    polish_zh_interpreter_rows,
     translate_tibetan_segments,
 )
 
@@ -661,7 +662,7 @@ def _detect_global_vad_and_turns(
         seg_conf=seg_conf,
         vad_segments=vad_segments,
         default_lang="bo",
-        max_flanked_zh_sec=12.0,
+        max_flanked_zh_sec=6.0,
     )
 
     timeline_rows = []
@@ -699,6 +700,25 @@ def _detect_global_vad_and_turns(
         "turns": turns,
         "asr_blocks": asr_blocks,
     }
+
+
+def _is_non_tibetan_bleed_row(text_bo: str, text_zh: str) -> bool:
+    """Detects boundary Mandarin bleed or pure background-noise placeholder rows."""
+    t_bo = (text_bo or "").strip()
+    t_zh = (text_zh or "").strip()
+    bo_letters = sum(1 for c in t_bo if "\u0f40" <= c <= "\u0fbc")
+    meta_markers = (
+        "現場口譯",
+        "無藏文語音",
+        "背景雜音",
+        "音訊不清，暫缺譯文",
+        "無意義語句，暫不翻譯",
+    )
+    if any(m in t_bo or m in t_zh for m in meta_markers):
+        return True
+    if bo_letters == 0:
+        return True
+    return False
 
 
 def _pad_turn_bounds(
@@ -772,11 +792,16 @@ def _run_turn_aware_pipeline(
     for t in turns:
         p1_path = turn_chk_dir / f"pass1_turn_{t['turn_index']:04d}.json"
         if p1_path.exists() and not force_reprocess:
-            pass1_by_turn[t["turn_index"]] = load_json(p1_path)
+            loaded_p1 = load_json(p1_path)
+            if t["lang"] == "zh" and transcribe_zh and not loaded_p1.get("zh_rows"):
+                missing_pass1 = True
+            else:
+                pass1_by_turn[t["turn_index"]] = loaded_p1
         else:
             missing_pass1 = True
 
     if missing_pass1:
+        need_bo_asr = any(t["lang"] == "bo" and t["turn_index"] not in pass1_by_turn for t in turns)
         if models is None:
             print("[2b/5] Loading local ASR models for Pass 1 transcription...")
             models = load_all_models(
@@ -786,6 +811,7 @@ def _run_turn_aware_pipeline(
                 transcribe_zh=transcribe_zh,
                 load_zh_anchor=use_zh_anchor,
                 existing_vad_lid=vad_lid_bundle,
+                load_bo_models=need_bo_asr,
             )
         asr_models = models["asr_models"]
         align_models = models["align_models"]
@@ -982,10 +1008,66 @@ def _run_turn_aware_pipeline(
 
     all_transcripts.sort(key=lambda x: (x["start"], x["end"]))
 
+    # Filter out boundary bleed / non-Tibetan placeholder rows flagged by audio-grounded Pass 2
+    bleed_bo_rows = [
+        r for r in all_transcripts
+        if r.get("lang") == "bo" and _is_non_tibetan_bleed_row(r.get("text_bo", ""), r.get("text_zh", ""))
+    ]
+    if bleed_bo_rows:
+        print(f"[Boundary Filter] Removed {len(bleed_bo_rows)} non-Tibetan boundary bleed/noise row(s) from BO output.")
+        all_transcripts = [
+            r for r in all_transcripts
+            if not (r.get("lang") == "bo" and _is_non_tibetan_bleed_row(r.get("text_bo", ""), r.get("text_zh", "")))
+        ]
+        # In bilingual mode, recover any Mandarin speech inside those boundary windows
+        if transcribe_zh:
+            if models is None:
+                models = load_all_models(
+                    device=target_device,
+                    compute_type=compute_type,
+                    use_mps_for_bo=False,
+                    transcribe_zh=True,
+                    load_zh_anchor=False,
+                    existing_vad_lid=vad_lid_bundle,
+                    load_bo_models=False,
+                )
+            # Coalesce adjacent bleed windows
+            bleed_wins: list[dict[str, Any]] = []
+            for br in sorted(bleed_bo_rows, key=lambda x: x["start"]):
+                if bleed_wins and (float(br["start"]) - float(bleed_wins[-1]["end"])) <= 1.0:
+                    bleed_wins[-1]["end"] = max(float(bleed_wins[-1]["end"]), float(br["end"]))
+                else:
+                    bleed_wins.append({"start": float(br["start"]), "end": float(br["end"]), "lang": "zh", "turn_index": br.get("turn_index", 0)})
+            recovered_zh = transcribe_zh_blocks(
+                audio,
+                bleed_wins,
+                models["asr_models"],
+                models["align_models"],
+                target_device,
+                initial_prompt=zh_initial_prompt,
+            )
+            zh_turns_meta = [t for t in turns if t["lang"] == "zh"]
+            for rz in recovered_zh:
+                matched_t = None
+                for zt in zh_turns_meta:
+                    if abs(float(rz["end"]) - float(zt["start"])) <= 2.5 or abs(float(rz["start"]) - float(zt["end"])) <= 2.5:
+                        matched_t = zt["turn_index"]
+                        break
+                t_tag = matched_t if matched_t is not None else 999
+                rz["chunk_index"] = t_tag
+                rz["turn_index"] = t_tag
+                rz["audio_file"] = f"turn_{t_tag:04d}.mp3"
+            if recovered_zh:
+                print(f"[Boundary Filter] Recovered {len(recovered_zh)} Mandarin segment(s) from boundary bleed windows.")
+                all_transcripts.extend(recovered_zh)
+                all_transcripts.sort(key=lambda x: (x["start"], x["end"]))
+
     # Pass 3: Full-session doctrinal consistency & polarity audit
     audit_records: list[dict[str, Any]] = []
+    bo_only_rows = [r for r in all_transcripts if r.get("lang") == "bo"]
+    diag_path = out_dir / "diagnostic_report.json"
+
     if v_enabled and enable_audit:
-        bo_only_rows = [r for r in all_transcripts if r.get("lang") == "bo"]
         if bo_only_rows:
             print("\n[4b/5] Running Pass 3 full-lecture doctrinal & polarity audit...")
             def _extract_mp3(st_s: float, ed_s: float) -> bytes:
@@ -1005,10 +1087,73 @@ def _run_turn_aware_pipeline(
             )
             if audit_records:
                 print(f"[Pass 3 Audit] Applied {len(audit_records)} audio-verified refinement(s).")
+                # Persist Pass 3 refinements back into cached pass2_turn_*.json files
+                by_turn: dict[int, list[dict[str, Any]]] = {}
+                for r in bo_only_rows:
+                    t_i = r.get("turn_index")
+                    if t_i is not None:
+                        by_turn.setdefault(int(t_i), []).append(r)
+                for t_i, rows_t in by_turn.items():
+                    p2_p = turn_chk_dir / f"pass2_turn_{t_i:04d}.json"
+                    if p2_p.exists():
+                        save_json(p2_p, {"turn_index": t_i, "bo_rows": rows_t})
+    elif diag_path.exists() and not force_reprocess:
+        try:
+            prev_diag = load_json(diag_path)
+            prev_fixes = prev_diag.get("pass3_audit_fixes") or []
+            if prev_fixes and bo_only_rows:
+                fix_map = {(round(float(f["start"]), 2), round(float(f["end"]), 2)): f for f in prev_fixes}
+                reapplied = 0
+                for r in bo_only_rows:
+                    f = fix_map.get((round(float(r["start"]), 2), round(float(r["end"]), 2)))
+                    if f:
+                        if f.get("new_bo"):
+                            r["text_bo"] = f["new_bo"]
+                        if f.get("new_zh"):
+                            r["text_zh"] = f["new_zh"]
+                            r["text"] = f["new_zh"]
+                        reapplied += 1
+                if reapplied:
+                    audit_records = prev_fixes
+                    print(f"[Pass 3 Cache] Re-applied {reapplied} previously verified Pass 3 refinement(s).")
+        except Exception:
+            pass
+
+    # Pass 2B: Polish Mandarin interpreter rows in bilingual mode (fix ASR homophones & restore punctuation)
+    if transcribe_zh and v_enabled:
+        zh_only_rows = [r for r in all_transcripts if r.get("lang") == "zh"]
+        if zh_only_rows:
+            zh_pol_cache = turn_chk_dir / "pass2_zh_polished.json"
+            pol_map: dict[str, str] = {}
+            if zh_pol_cache.exists() and not force_reprocess and not pass2_only:
+                pol_map = load_json(zh_pol_cache) or {}
+
+            unpolished: list[dict[str, Any]] = []
+            for r in zh_only_rows:
+                key = f"{r['start']:.3f}_{r['end']:.3f}"
+                if key in pol_map and pol_map[key]:
+                    r["text_zh"] = pol_map[key]
+                    r["text"] = pol_map[key]
+                else:
+                    unpolished.append(r)
+
+            if unpolished:
+                print(f"\n[4c/5] Polishing {len(unpolished)} Mandarin interpreter segment(s) (homophones & punctuation)...")
+                polish_zh_interpreter_rows(
+                    zh_rows=unpolished,
+                    bo_rows=bo_only_rows,
+                    reference_text=resolved_ref,
+                    config=v_cfg,
+                    token_tracker=token_tracker,
+                )
+                for r in zh_only_rows:
+                    pol_map[f"{r['start']:.3f}_{r['end']:.3f}"] = r.get("text_zh", "")
+                save_json(zh_pol_cache, pol_map)
+            else:
+                print(f"[4c/5] Loaded cached polished Mandarin interpreter rows ({len(zh_only_rows)} rows).")
 
     # Save diagnostic report + cost summary
     cost_est = estimate_vertex_cost_ntd(token_tracker)
-    diag_path = out_dir / "diagnostic_report.json"
     save_json(
         diag_path,
         {
@@ -1179,6 +1324,10 @@ def run_pipeline(
     all_timeline.sort(key=lambda x: (x["start"], x["end"]))
     all_asr_blocks.sort(key=lambda x: (x["start"], x["end"]))
     all_transcripts.sort(key=lambda x: (x["start"], x["end"]))
+    all_transcripts = [
+        r for r in all_transcripts
+        if not (r.get("lang") == "bo" and _is_non_tibetan_bleed_row(r.get("text_bo", ""), r.get("text_zh", "")))
+    ]
 
     artifacts = export_all_formats(
         output_dir=out_dir,

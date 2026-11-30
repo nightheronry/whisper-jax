@@ -172,10 +172,10 @@ def detect_hybrid_zh_bo(
     lid_verifier: Any | None,
     chunk: np.ndarray,
 ) -> tuple[str, float]:
-    """Two-tier int8 LID: fast base model for clear speech, escalating borderline chunks to v3-turbo."""
+    """Two-tier int8 LID: fast base model for clear speech, escalating borderline chunks to verifier."""
     lang, conf, bo_r, zh_r = _fast_lid_votes(lid_fast, chunk)
     if lid_verifier is not None and lid_verifier is not lid_fast:
-        if 0.90 <= zh_r < 0.975 and bo_r < 0.02:
+        if 0.35 <= zh_r < 0.98 and bo_r < 0.03:
             lang, conf, _, _ = _fast_lid_votes(lid_verifier, chunk)
     return lang, conf
 
@@ -399,11 +399,11 @@ def smooth_langs_binary(
     seg_conf: list[float] | None = None,
     vad_segments: list[dict[str, Any]] | None = None,
     default_lang: str = "bo",
-    max_zh_island_sec: float = 8.0,
-    zh_strict_conf: float = 0.992,
-    max_flanked_zh_sec: float = 12.0,
+    max_zh_island_sec: float = 4.5,
+    zh_strict_conf: float = 0.94,
+    max_flanked_zh_sec: float = 6.0,
 ) -> list[str]:
-    """Smooths language tags and fixes brief pseudo-Chinese hallucination islands flanked by Tibetan."""
+    """Smooths language tags and fixes brief low-confidence islands without eroding turn boundaries."""
     out = seg_lang[:]
     n = len(out)
     if n == 0:
@@ -423,21 +423,21 @@ def smooth_langs_binary(
         if out[i] not in {"zh", "bo"}:
             out[i] = out[i - 1] if i > 0 else default_lang
 
+    # Use a frozen snapshot so boundary smoothing never triggers an in-place domino cascade
     if seg_conf is not None and vad_segments is not None:
-        for i in range(n):
+        snap = out[:]
+        for i in range(1, n - 1):
             dur = float(vad_segments[i]["end"]) - float(vad_segments[i]["start"])
             conf = float(seg_conf[i])
-            if out[i] == "zh" and dur <= max_zh_island_sec and conf < zh_strict_conf:
-                left_bo = (i > 0 and out[i - 1] == "bo")
-                right_bo = (i + 1 < n and out[i + 1] == "bo")
-                if left_bo or right_bo:
+            if snap[i] == "zh" and dur <= max_zh_island_sec and conf < zh_strict_conf:
+                if snap[i - 1] == "bo" and snap[i + 1] == "bo":
                     out[i] = "bo"
-            elif out[i] == "bo" and dur <= 2.5 and conf < 0.60 and 0 < i < n - 1:
-                if out[i - 1] == "zh" and out[i + 1] == "zh":
-                    if float(seg_conf[i - 1]) >= 0.995 and float(seg_conf[i + 1]) >= 0.995:
+            elif snap[i] == "bo" and dur <= 3.0 and conf < 0.65:
+                if snap[i - 1] == "zh" and snap[i + 1] == "zh":
+                    if float(seg_conf[i - 1]) >= 0.97 and float(seg_conf[i + 1]) >= 0.97:
                         out[i] = "zh"
 
-    # Absorb any short contiguous 'zh' island flanked on both sides by substantial 'bo' runs
+    # Absorb only brief, low-confidence 'zh' islands flanked on BOTH sides by 'bo'
     if vad_segments is not None and max_flanked_zh_sec > 0:
         i = 0
         while i < n:
@@ -450,7 +450,12 @@ def smooth_langs_binary(
             island_dur = float(vad_segments[j - 1]["end"]) - float(vad_segments[i]["start"])
             has_left_bo = i > 0 and out[i - 1] == "bo"
             has_right_bo = j < n and out[j] == "bo"
-            if has_left_bo and has_right_bo and island_dur <= max_flanked_zh_sec:
+            mean_conf = (
+                sum(float(seg_conf[k]) for k in range(i, j)) / max(1, j - i)
+                if seg_conf is not None
+                else 0.0
+            )
+            if has_left_bo and has_right_bo and island_dur <= max_flanked_zh_sec and mean_conf < 0.95:
                 for k in range(i, j):
                     out[k] = "bo"
             i = j

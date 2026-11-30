@@ -364,6 +364,7 @@ def load_all_models(
     use_mps_for_bo: bool = True,
     load_zh_anchor: bool = True,
     existing_vad_lid: dict[str, Any] | None = None,
+    load_bo_models: bool = True,
 ) -> dict[str, Any]:
     """Loads and returns all requested ASR, Alignment, LID, and VAD models."""
     print(f"Loading models on device={device} (compute_type={compute_type})...")
@@ -409,16 +410,19 @@ def load_all_models(
         asr_models["zh"] = asr_models.get("zh_anchor") or asr_models.get("lid_fast")
 
     # 2. Tibetan ASR
-    if use_mps_for_bo and device == "mps":
-        bo_model = MPSWhisperPipeline(BO_MPS_WHISPER_MODEL, device="mps")
+    if load_bo_models:
+        if use_mps_for_bo and device == "mps":
+            bo_model = MPSWhisperPipeline(BO_MPS_WHISPER_MODEL, device="mps")
+        else:
+            bo_model = whisperx.load_model(
+                BO_MPS_WHISPER_MODEL,
+                device if device != "mps" else "cpu",
+                compute_type=compute_type if device != "mps" else "float32",
+                language="bo",
+            )
+        asr_models["bo"] = bo_model
     else:
-        bo_model = whisperx.load_model(
-            BO_MPS_WHISPER_MODEL,
-            device if device != "mps" else "cpu",
-            compute_type=compute_type if device != "mps" else "float32",
-            language="bo",
-        )
-    asr_models["bo"] = bo_model
+        asr_models["bo"] = None
 
     # 3. Align models
     align_models = {"zh": None, "bo": None}
@@ -428,11 +432,12 @@ def load_all_models(
         except Exception as e:
             print(f"[WARN] Chinese align model failed: {e}")
 
-    try:
-        align_dev = "mps" if (device == "mps" and torch.backends.mps.is_available()) else "cpu"
-        align_models["bo"] = whisperx.load_align_model("bo", align_dev, model_name=BO_ALIGN_MODEL)
-    except Exception as e:
-        print(f"[WARN] Tibetan align model failed: {e}")
+    if load_bo_models:
+        try:
+            align_dev = "mps" if (device == "mps" and torch.backends.mps.is_available()) else "cpu"
+            align_models["bo"] = whisperx.load_align_model("bo", align_dev, model_name=BO_ALIGN_MODEL)
+        except Exception as e:
+            print(f"[WARN] Tibetan align model failed: {e}")
 
     # 4. Ensure VAD model is available on MPS/CUDA/CPU
     if vad_model is None:
