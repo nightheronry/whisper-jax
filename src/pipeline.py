@@ -11,6 +11,7 @@ import torch
 import whisperx
 
 from src.audio import (
+    _lang_probs,
     build_lid_blocks,
     detect_block_language_zh_bo,
     detect_hybrid_zh_bo,
@@ -1008,17 +1009,46 @@ def _run_turn_aware_pipeline(
 
     all_transcripts.sort(key=lambda x: (x["start"], x["end"]))
 
-    # Filter out boundary bleed / non-Tibetan placeholder rows flagged by audio-grounded Pass 2
+    # Filter out boundary bleed / non-Tibetan placeholder rows (both text markers & acoustic Mandarin bleed at turn edges)
     bleed_bo_rows = [
         r for r in all_transcripts
         if r.get("lang") == "bo" and _is_non_tibetan_bleed_row(r.get("text_bo", ""), r.get("text_zh", ""))
     ]
+    bleed_ids = {id(r) for r in bleed_bo_rows}
+
+    # Acoustically check first 2 & last 2 remaining BO segments of each BO turn for phonetic-transliterated Mandarin bleed
+    rem_bo_by_turn: dict[Any, list[dict[str, Any]]] = {}
+    for r in all_transcripts:
+        if r.get("lang") == "bo" and id(r) not in bleed_ids:
+            rem_bo_by_turn.setdefault(r.get("turn_index"), []).append(r)
+
+    edge_candidates: list[dict[str, Any]] = []
+    for t_rows in rem_bo_by_turn.values():
+        idxs = sorted({0, 1, len(t_rows) - 2, len(t_rows) - 1})
+        for ix in idxs:
+            if 0 <= ix < len(t_rows):
+                edge_candidates.append(t_rows[ix])
+
+    if edge_candidates:
+        if vad_lid_bundle is None and models is None:
+            vad_lid_bundle = load_vad_and_lid_models(target_device)
+        fast_m = (vad_lid_bundle or {}).get("lid_fast") or ((models or {}).get("asr_models") or {}).get("lid_fast") or ((models or {}).get("asr_models") or {}).get("zh")
+        ver_m = (vad_lid_bundle or {}).get("lid_verifier") or ((models or {}).get("asr_models") or {}).get("zh") or fast_m
+        if fast_m is not None:
+            for cand in edge_candidates:
+                c_clip = audio[int(float(cand["start"]) * SAMPLE_RATE) : int(float(cand["end"]) * SAMPLE_RATE)]
+                if len(c_clip) < int(0.8 * SAMPLE_RATE):
+                    continue
+                p_fast = dict(_lang_probs(fast_m, c_clip))
+                if p_fast.get("zh", 0.0) >= 0.85 and p_fast.get("bo", 0.0) < 0.01:
+                    p_ver = dict(_lang_probs(ver_m, c_clip)) if (ver_m is not None and ver_m is not fast_m) else p_fast
+                    if p_ver.get("zh", 0.0) >= 0.985 and p_ver.get("bo", 0.0) < 0.005:
+                        bleed_bo_rows.append(cand)
+                        bleed_ids.add(id(cand))
+
     if bleed_bo_rows:
         print(f"[Boundary Filter] Removed {len(bleed_bo_rows)} non-Tibetan boundary bleed/noise row(s) from BO output.")
-        all_transcripts = [
-            r for r in all_transcripts
-            if not (r.get("lang") == "bo" and _is_non_tibetan_bleed_row(r.get("text_bo", ""), r.get("text_zh", "")))
-        ]
+        all_transcripts = [r for r in all_transcripts if id(r) not in bleed_ids]
         # In bilingual mode, recover any Mandarin speech inside those boundary windows
         if transcribe_zh:
             if models is None:
