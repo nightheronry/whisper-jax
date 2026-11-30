@@ -66,8 +66,7 @@ def merge_transcript_rows(
             cur.get("lang") == "zh"
             and same_lang
             and same_source
-            and same_chunk
-            and gap <= zh_max_gap
+            and gap <= max(zh_max_gap, 1.5)
             and new_len <= zh_max_block_sec
         )
         if should_merge_zh:
@@ -109,7 +108,14 @@ def merge_subtitle_rows(
             allowed_gap = -1.0
             allowed_len = -1.0
 
-        if same_lang and same_source and same_chunk and gap <= allowed_gap and new_len <= allowed_len:
+        can_merge_sec = (
+            same_lang
+            and same_source
+            and (same_chunk or lang == "zh")
+            and gap <= (max(allowed_gap, 1.5) if lang == "zh" else allowed_gap)
+            and new_len <= allowed_len
+        )
+        if can_merge_sec:
             prev["end"] = cur["end"]
             prev["text"] = merge_text_piece(prev.get("text"), cur.get("text"), str(lang))
             prev["text_bo"] = merge_text_piece(prev.get("text_bo"), cur.get("text_bo"), "bo")
@@ -186,7 +192,14 @@ def build_rtf_sections(
         gap = float(item["start"]) - float(current["end"])
         new_len = float(item["end"]) - float(current["start"])
 
-        if same_lang and same_source and same_chunk and gap <= allowed_gap and new_len <= allowed_len:
+        can_merge_sec = (
+            same_lang
+            and same_source
+            and (same_chunk or lang == "zh")
+            and gap <= (max(allowed_gap, 1.5) if lang == "zh" else allowed_gap)
+            and new_len <= allowed_len
+        )
+        if can_merge_sec:
             current["end"] = item["end"]
             current["rows"].append(item)
         else:

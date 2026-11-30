@@ -1016,66 +1016,95 @@ def _run_turn_aware_pipeline(
     ]
     bleed_ids = {id(r) for r in bleed_bo_rows}
 
-    # Acoustically check first 2 & last 2 remaining BO segments of each BO turn for phonetic-transliterated Mandarin bleed
+    # Iteratively peel off any phonetic-transliterated Mandarin bleed from the start/end of each BO turn
     rem_bo_by_turn: dict[Any, list[dict[str, Any]]] = {}
     for r in all_transcripts:
         if r.get("lang") == "bo" and id(r) not in bleed_ids:
             rem_bo_by_turn.setdefault(r.get("turn_index"), []).append(r)
 
-    edge_candidates: list[dict[str, Any]] = []
-    for t_rows in rem_bo_by_turn.values():
-        idxs = sorted({0, 1, len(t_rows) - 2, len(t_rows) - 1})
-        for ix in idxs:
-            if 0 <= ix < len(t_rows):
-                edge_candidates.append(t_rows[ix])
-
-    if edge_candidates:
+    if rem_bo_by_turn:
         if vad_lid_bundle is None and models is None:
             vad_lid_bundle = load_vad_and_lid_models(target_device)
         fast_m = (vad_lid_bundle or {}).get("lid_fast") or ((models or {}).get("asr_models") or {}).get("lid_fast") or ((models or {}).get("asr_models") or {}).get("zh")
         ver_m = (vad_lid_bundle or {}).get("lid_verifier") or ((models or {}).get("asr_models") or {}).get("zh") or fast_m
-        if fast_m is not None:
-            for cand in edge_candidates:
-                c_clip = audio[int(float(cand["start"]) * SAMPLE_RATE) : int(float(cand["end"]) * SAMPLE_RATE)]
-                if len(c_clip) < int(0.8 * SAMPLE_RATE):
-                    continue
-                p_fast = dict(_lang_probs(fast_m, c_clip))
-                if p_fast.get("zh", 0.0) >= 0.85 and p_fast.get("bo", 0.0) < 0.01:
-                    p_ver = dict(_lang_probs(ver_m, c_clip)) if (ver_m is not None and ver_m is not fast_m) else p_fast
-                    if p_ver.get("zh", 0.0) >= 0.985 and p_ver.get("bo", 0.0) < 0.005:
-                        bleed_bo_rows.append(cand)
-                        bleed_ids.add(id(cand))
+
+        def _is_acoustic_zh_bleed(cand: dict[str, Any], is_orphan_or_short: bool = False) -> bool:
+            if fast_m is None:
+                return False
+            c_clip = audio[int(float(cand["start"]) * SAMPLE_RATE) : int(float(cand["end"]) * SAMPLE_RATE)]
+            if len(c_clip) < int(0.6 * SAMPLE_RATE):
+                return False
+            if is_orphan_or_short and ver_m is not None:
+                p_ver = dict(_lang_probs(ver_m, c_clip))
+                return p_ver.get("zh", 0.0) >= 0.985 and p_ver.get("bo", 0.0) < 0.005
+            p_fast = dict(_lang_probs(fast_m, c_clip))
+            if p_fast.get("zh", 0.0) >= 0.15 and p_fast.get("bo", 0.0) < 0.05:
+                p_ver = dict(_lang_probs(ver_m, c_clip)) if (ver_m is not None and ver_m is not fast_m) else p_fast
+                if p_ver.get("zh", 0.0) >= 0.985 and p_ver.get("bo", 0.0) < 0.005:
+                    return True
+            return False
+
+        for t_rows in rem_bo_by_turn.values():
+            while t_rows and _is_acoustic_zh_bleed(
+                t_rows[0],
+                is_orphan_or_short=(len(t_rows) == 1 or (float(t_rows[0]["end"]) - float(t_rows[0]["start"])) <= 5.0),
+            ):
+                cand = t_rows.pop(0)
+                bleed_bo_rows.append(cand)
+                bleed_ids.add(id(cand))
+            while t_rows and _is_acoustic_zh_bleed(
+                t_rows[-1],
+                is_orphan_or_short=(len(t_rows) == 1 or (float(t_rows[-1]["end"]) - float(t_rows[-1]["start"])) <= 5.0),
+            ):
+                cand = t_rows.pop()
+                bleed_bo_rows.append(cand)
+                bleed_ids.add(id(cand))
 
     if bleed_bo_rows:
         print(f"[Boundary Filter] Removed {len(bleed_bo_rows)} non-Tibetan boundary bleed/noise row(s) from BO output.")
         all_transcripts = [r for r in all_transcripts if id(r) not in bleed_ids]
         # In bilingual mode, recover any Mandarin speech inside those boundary windows
         if transcribe_zh:
-            if models is None:
-                models = load_all_models(
-                    device=target_device,
-                    compute_type=compute_type,
-                    use_mps_for_bo=False,
-                    transcribe_zh=True,
-                    load_zh_anchor=False,
-                    existing_vad_lid=vad_lid_bundle,
-                    load_bo_models=False,
-                )
-            # Coalesce adjacent bleed windows
+            # Coalesce adjacent bleed windows and cache recovered Mandarin ASR per window
             bleed_wins: list[dict[str, Any]] = []
             for br in sorted(bleed_bo_rows, key=lambda x: x["start"]):
                 if bleed_wins and (float(br["start"]) - float(bleed_wins[-1]["end"])) <= 1.0:
                     bleed_wins[-1]["end"] = max(float(bleed_wins[-1]["end"]), float(br["end"]))
                 else:
                     bleed_wins.append({"start": float(br["start"]), "end": float(br["end"]), "lang": "zh", "turn_index": br.get("turn_index", 0)})
-            recovered_zh = transcribe_zh_blocks(
-                audio,
-                bleed_wins,
-                models["asr_models"],
-                models["align_models"],
-                target_device,
-                initial_prompt=zh_initial_prompt,
-            )
+
+            rec_cache_path = turn_chk_dir / "recovered_zh_bleed.json"
+            rec_cache: dict[str, list[dict[str, Any]]] = {}
+            if rec_cache_path.exists() and not force_reprocess:
+                rec_cache = load_json(rec_cache_path) or {}
+
+            missing_wins = [w for w in bleed_wins if f"{w['start']:.3f}_{w['end']:.3f}" not in rec_cache]
+            if missing_wins:
+                if models is None:
+                    models = load_all_models(
+                        device=target_device,
+                        compute_type=compute_type,
+                        use_mps_for_bo=False,
+                        transcribe_zh=True,
+                        load_zh_anchor=False,
+                        existing_vad_lid=vad_lid_bundle,
+                        load_bo_models=False,
+                    )
+                for mw in missing_wins:
+                    w_key = f"{mw['start']:.3f}_{mw['end']:.3f}"
+                    rec_cache[w_key] = transcribe_zh_blocks(
+                        audio,
+                        [mw],
+                        models["asr_models"],
+                        models["align_models"],
+                        target_device,
+                        initial_prompt=zh_initial_prompt,
+                    )
+                save_json(rec_cache_path, rec_cache)
+
+            recovered_zh: list[dict[str, Any]] = []
+            for w in bleed_wins:
+                recovered_zh.extend(rec_cache.get(f"{w['start']:.3f}_{w['end']:.3f}", []))
             zh_turns_meta = [t for t in turns if t["lang"] == "zh"]
             for rz in recovered_zh:
                 matched_t = None
