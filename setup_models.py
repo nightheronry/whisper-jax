@@ -29,7 +29,9 @@ preload_liblzma()
 from src.config import (
     BO_ALIGN_MODEL,
     BO_KENLM_ARPA_PATH,
+    BO_MLX_WHISPER_DIR,
     BO_MPS_WHISPER_MODEL,
+    BO_WHISPER_MODEL,
     CACHE_DIR,
     ZH_ALIGN_MODEL,
     ZH_ASR_MODEL,
@@ -63,6 +65,8 @@ def check_python_packages() -> bool:
         ("google.genai", "Google GenAI SDK"),
         ("ffmpeg", "ffmpeg-python"),
     ]
+    if sys.platform == "darwin" and os.uname().machine == "arm64":
+        pkgs.append(("mlx_whisper", "MLX Whisper (Apple Silicon fp16)"))
     missing = []
     for mod, name in pkgs:
         try:
@@ -162,6 +166,13 @@ def warmup_hf_models() -> bool:
             except Exception:
                 pass
             print("[OK]")
+        if get_default_device() == "mps":
+            from src.models import _has_mlx_whisper, ensure_mlx_whisper_model
+
+            if _has_mlx_whisper():
+                print(f" - Preparing MLX fp16 weights for {BO_WHISPER_MODEL}...", end=" ", flush=True)
+                ensure_mlx_whisper_model(BO_WHISPER_MODEL, BO_MLX_WHISPER_DIR)
+                print("[OK]")
         return True
     except Exception as e:
         print(f"[WARN] Failed to pre-warm all models: {e}")

@@ -30,7 +30,19 @@ ZH_ASR_MODEL = os.getenv("ZH_ASR_MODEL", "phate334/Breeze-ASR-25-int8-CT2")
 FAST_LID_MODEL = os.getenv("FAST_LID_MODEL", "Systran/faster-whisper-base")
 ZH_ANCHOR_MODEL = os.getenv("ZH_ANCHOR_MODEL", "phate334/Breeze-ASR-25-int8-CT2")
 ZH_ALIGN_MODEL = "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn"
-BO_MPS_WHISPER_MODEL = "openpecha/op-whisper_small-ft-v2"
+MLX_MODELS_DIR = ROOT_DIR / "mlx_models"
+BO_WHISPER_MODEL = os.getenv("BO_WHISPER_MODEL", "GarchenArchive/whisper-large-v3-turbo-tibetan-buddhist")
+BO_MPS_WHISPER_MODEL = BO_WHISPER_MODEL  # Backward-compatible alias
+BO_MLX_WHISPER_DIR = Path(
+    os.getenv("BO_MLX_WHISPER_DIR", str(MLX_MODELS_DIR / BO_WHISPER_MODEL.replace("/", "_")))
+)
+BO_WHISPER_BACKEND = os.getenv("BO_WHISPER_BACKEND", "auto").strip().lower()  # 'auto', 'mlx', or 'mps'
+BO_MAX_NEW_TOKENS = int(os.getenv("BO_MAX_NEW_TOKENS", "442"))
+# Tibetan uses ~45 UTF-8 byte tokens/sec and Whisper stops at 448; keep slices <= 9.5s (8.5s + 1.0s tail)
+BO_SLICE_TARGET_SEC = float(os.getenv("BO_SLICE_TARGET_SEC", "7.5"))
+BO_SLICE_MIN_SEC = float(os.getenv("BO_SLICE_MIN_SEC", "4.8"))
+BO_SLICE_MAX_SEC = float(os.getenv("BO_SLICE_MAX_SEC", "8.5"))
+BO_SLICE_TAIL_MERGE_SEC = float(os.getenv("BO_SLICE_TAIL_MERGE_SEC", "1.0"))
 BO_ALIGN_MODEL = "openpecha/op-wav2vec2-ft-v17"
 BO_KENLM_BIN_PATH = CACHE_DIR / "bokenlm_dharma_syl_3gram.bin"
 BO_KENLM_FALLBACK_BIN_PATH = CACHE_DIR / "bokenlm_syl_v04_3gram.bin"

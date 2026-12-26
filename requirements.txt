@@ -4,10 +4,11 @@ torchaudio>=2.2.0
 transformers>=4.40.0
 huggingface-hub>=0.20.0
 
-# Audio I/O, VAD, and WhisperX
+# Audio I/O, VAD, and WhisperX / Apple Silicon MLX
 ffmpeg-python>=0.2.0
 whisperx>=3.1.1
 pyannote.audio>=3.1.0
+mlx-whisper>=0.4.0; sys_platform == 'darwin' and platform_machine == 'arm64'
 
 # Tibetan & Chinese NLP / Romanization
 opencc-python-reimplemented>=0.1.7

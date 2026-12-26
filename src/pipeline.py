@@ -26,6 +26,10 @@ from src.audio import (
     split_vad_on_lang_shift,
 )
 from src.config import (
+    BO_SLICE_MAX_SEC,
+    BO_SLICE_MIN_SEC,
+    BO_SLICE_TAIL_MERGE_SEC,
+    BO_SLICE_TARGET_SEC,
     SAMPLE_RATE,
     get_default_compute_type,
     get_default_device,
@@ -38,6 +42,7 @@ from src.exporters import (
     save_json,
 )
 from src.models import (
+    MLXWhisperPipeline,
     MPSWhisperPipeline,
     clean_wylie_repetitions,
     decode_wav2vec2_ctc_beam,
@@ -263,7 +268,7 @@ def extract_bo_pass1_segments(
     asr_models: dict[str, Any],
     align_models: dict[str, Any],
     device: str,
-    bo_slice_sec: float = 9.0,
+    bo_slice_sec: float = BO_SLICE_TARGET_SEC,
 ) -> list[dict[str, Any]]:
     """Runs Pass 1 Whisper + Wav2Vec2 CTC (beam & greedy) on padded Tibetan blocks."""
     if not bo_blocks:
@@ -287,12 +292,12 @@ def extract_bo_pass1_segments(
             blk_audio,
             sample_rate=SAMPLE_RATE,
             target_sec=bo_slice_sec,
-            min_sec=6.0,
-            max_sec=11.0,
-            tail_merge_sec=1.8,
+            min_sec=BO_SLICE_MIN_SEC,
+            max_sec=BO_SLICE_MAX_SEC,
+            tail_merge_sec=BO_SLICE_TAIL_MERGE_SEC,
         )
         sub_chunks = [blk_audio[s_off:end_off] for s_off, end_off in pause_slices]
-        if isinstance(bo_whisper, MPSWhisperPipeline):
+        if isinstance(bo_whisper, (MLXWhisperPipeline, MPSWhisperPipeline)) or hasattr(bo_whisper, "transcribe_batch"):
             batch_raw_txts = bo_whisper.transcribe_batch(sub_chunks)
         else:
             batch_raw_txts = None
@@ -377,7 +382,7 @@ def transcribe_bo_hybrid(
     reference_text: str = "",
     rolling_context: str = "",
     vertex_config: dict[str, Any] | None = None,
-    bo_slice_sec: float = 9.0,
+    bo_slice_sec: float = BO_SLICE_TARGET_SEC,
     zh_anchor_text: str = "",
     next_context: str = "",
     audio_bytes: bytes | None = None,
@@ -876,7 +881,7 @@ def _run_turn_aware_pipeline(
                     asr_models=asr_models,
                     align_models=align_models,
                     device=target_device,
-                    bo_slice_sec=9.0,
+                    bo_slice_sec=BO_SLICE_TARGET_SEC,
                 )
                 p1_data = {
                     "turn_index": t_idx,

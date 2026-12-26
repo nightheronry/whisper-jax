@@ -6,7 +6,7 @@ A production-grade, modular Python pipeline for transcribing Lhasa-dialect Tibet
 
 ## Key Highlights
 
-- **Dual-Acoustic ModelFusion + Binary Dharma KenLM**: Combines OpenPecha's fine-tuned Whisper (`openpecha/op-whisper_small-ft-v2`) and 1.28GB Wav2Vec2 CTC acoustic model (`openpecha/op-wav2vec2-ft-v17`) with a Dharma-adapted binary 3-gram KenLM trie (`bokenlm_dharma_syl_3gram.bin`, interpolated with local Tibetan Dharma lecture transcripts + canonical glossary terms for sub-second loading and improved Tibetan orthography).
+- **Dual-Acoustic ModelFusion + Binary Dharma KenLM**: Combines Dharma-specialized Whisper Large-v3-Turbo (`GarchenArchive/whisper-large-v3-turbo-tibetan-buddhist`, running natively in Apple Silicon MLX `fp16` or PyTorch `mps`/`cuda`) and 1.28GB Wav2Vec2 CTC acoustic model (`openpecha/op-wav2vec2-ft-v17`) with a Dharma-adapted binary 3-gram KenLM trie (`bokenlm_dharma_syl_3gram.bin`, interpolated with local Tibetan Dharma lecture transcripts + canonical glossary terms for sub-second loading and improved Tibetan orthography).
 - **Hallucination Elimination**: Frame-synchronous CTC syllable counts dynamically truncate autoregressive Whisper hallucinations during zero-padded silence windows.
 - **Smart Breath-Pause Slicing**: Automatically finds minimum RMS energy regions (80ms windows) to slice audio naturally between sentences without cutting spoken syllables in half.
 - **MPS-Accelerated VAD + Two-Tier `int8` Hybrid LID**: Runs Pyannote VAD on Apple Silicon `mps` GPU + two-tier CTranslate2 `int8` language identification (`faster-whisper-base` + `Breeze-ASR-25` borderline verification) for ~17x faster speaker-turn segmentation with high Tibetan recall.
@@ -178,8 +178,8 @@ flowchart TD
     Audio["Long MP3 Audio"] --> VAD["MPS Pyannote VAD + Two-Tier int8 LID + Island Smoothing"]
     Audio --> RAG["Local 24-Juan Lamrim & Lojong Scripture RAG (Auto-Inferred)"]
     VAD --> Turns["Turn-Aware Pairing (BO Geshe Turn + Paired ZH Interpreter Turn)"]
-    Turns --> PauseCut["Smart Pause Slicing (~9s)"]
-    PauseCut --> Whisper["OpenPecha Whisper Small (MPS/CUDA)"]
+    Turns --> PauseCut["Smart Pause Slicing (~7.5s, <=9.5s)"]
+    PauseCut --> Whisper["Tibetan Whisper Large-v3-Turbo (MLX fp16 / MPS)"]
     PauseCut --> CTC["Wav2Vec2 CTC + Dharma Binary BoKenlm 3-gram (Beam + Greedy)"]
     Turns --> ZHAnchor["Dharma-Prompted Mandarin Anchor (MediaTek Breeze-ASR-25 int8)"]
     CTC --> Pass1["Pass 1 Raw Acoustic Checkpoints"]

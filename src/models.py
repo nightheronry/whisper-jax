@@ -1,5 +1,7 @@
-"""ASR and Alignment Model loaders (Whisper, Wav2Vec2 CTC, BoKenlm)."""
+"""ASR and Alignment Model loaders (MLX/MPS Whisper, Wav2Vec2 CTC, BoKenlm)."""
 
+import gc
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -15,8 +17,13 @@ from src.config import (
     BO_KENLM_ARPA_PATH,
     BO_KENLM_BIN_PATH,
     BO_KENLM_FALLBACK_BIN_PATH,
+    BO_MAX_NEW_TOKENS,
+    BO_MLX_WHISPER_DIR,
     BO_MPS_WHISPER_MODEL,
+    BO_WHISPER_BACKEND,
+    BO_WHISPER_MODEL,
     FAST_LID_MODEL,
+    MLX_MODELS_DIR,
     SAMPLE_RATE,
     ZH_ALIGN_MODEL,
     ZH_ANCHOR_MODEL,
@@ -28,16 +35,153 @@ preload_liblzma()
 _BO_CTC_BEAM_DECODER_CACHE: dict[str, Any] = {}
 
 
-class MPSWhisperPipeline:
-    """Runs batch inference for Tibetan Whisper on Apple Silicon MPS (or CUDA/CPU).
+def _has_mlx_whisper() -> bool:
+    try:
+        import mlx.core  # noqa: F401
+        import mlx_whisper  # noqa: F401
 
-    Uses float32 on MPS to avoid SDPA cross-attention overflow and custom prompt IDs.
+        return True
+    except Exception:
+        return False
+
+
+def ensure_mlx_whisper_model(
+    model_id: str = BO_WHISPER_MODEL,
+    mlx_out_dir: str | Path | None = None,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Ensures a HuggingFace Whisper checkpoint is converted to mlx_whisper fp16 format."""
+    target_dir = Path(mlx_out_dir) if mlx_out_dir is not None else (MLX_MODELS_DIR / model_id.replace("/", "_"))
+    cfg_path = target_dir / "config.json"
+    weights_path = target_dir / "weights.safetensors"
+    alt_weights = target_dir / "weights.npz"
+
+    if cfg_path.exists() and (weights_path.exists() or alt_weights.exists()):
+        return target_dir
+
+    from safetensors.torch import save_file
+
+    print(f"Converting {model_id} to MLX fp16 format at {target_dir}...")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    hf_model = WhisperForConditionalGeneration.from_pretrained(
+        model_id,
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+    )
+    cfg = hf_model.config
+    mlx_cfg = {
+        "n_mels": cfg.num_mel_bins,
+        "n_audio_ctx": cfg.max_source_positions,
+        "n_audio_state": cfg.d_model,
+        "n_audio_head": cfg.encoder_attention_heads,
+        "n_audio_layer": cfg.encoder_layers,
+        "n_vocab": cfg.vocab_size,
+        "n_text_ctx": cfg.max_target_positions,
+        "n_text_state": cfg.d_model,
+        "n_text_head": cfg.decoder_attention_heads,
+        "n_text_layer": cfg.decoder_layers,
+        "model_type": "whisper",
+    }
+    cfg_path.write_text(json.dumps(mlx_cfg, indent=2), encoding="utf-8")
+
+    sd = hf_model.model.state_dict()
+    new_sd: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        if k == "encoder.embed_positions.weight":
+            continue
+        nk = k
+        nk = nk.replace("decoder.embed_positions.weight", "decoder.positional_embedding")
+        nk = nk.replace("decoder.embed_tokens.weight", "decoder.token_embedding.weight")
+        nk = nk.replace("encoder.layer_norm.", "encoder.ln_post.")
+        nk = nk.replace("decoder.layer_norm.", "decoder.ln.")
+        nk = nk.replace(".layers.", ".blocks.")
+        nk = nk.replace(".self_attn.", ".attn.")
+        nk = nk.replace(".self_attn_layer_norm.", ".attn_ln.")
+        nk = nk.replace(".encoder_attn.", ".cross_attn.")
+        nk = nk.replace(".encoder_attn_layer_norm.", ".cross_attn_ln.")
+        nk = nk.replace(".q_proj.", ".query.")
+        nk = nk.replace(".k_proj.", ".key.")
+        nk = nk.replace(".v_proj.", ".value.")
+        nk = nk.replace(".out_proj.", ".out.")
+        nk = nk.replace(".fc1.", ".mlp1.")
+        nk = nk.replace(".fc2.", ".mlp2.")
+        nk = nk.replace(".final_layer_norm.", ".mlp_ln.")
+        if nk in ("encoder.conv1.weight", "encoder.conv2.weight"):
+            v = v.permute(0, 2, 1).contiguous()
+        new_sd[nk] = v.to(dtype).contiguous()
+
+    save_file(new_sd, str(weights_path))
+    del hf_model, sd, new_sd
+    gc.collect()
+    return target_dir
+
+
+class MLXWhisperPipeline:
+    """Runs Tibetan Whisper in native Apple Silicon MLX fp16 (~1.54 GB RAM for large-v3-turbo)."""
+
+    def __init__(
+        self,
+        model_id: str = BO_WHISPER_MODEL,
+        mlx_dir: str | Path | None = None,
+        sample_len: int = BO_MAX_NEW_TOKENS,
+    ):
+        import mlx.core as mx
+        import mlx_whisper
+        from mlx_whisper.transcribe import ModelHolder
+
+        self.model_id = model_id
+        resolved_dir = mlx_dir
+        if resolved_dir is None:
+            resolved_dir = BO_MLX_WHISPER_DIR if model_id == BO_WHISPER_MODEL else (MLX_MODELS_DIR / model_id.replace("/", "_"))
+        self.mlx_dir = ensure_mlx_whisper_model(model_id=model_id, mlx_out_dir=resolved_dir)
+        self.sample_len = min(442, max(96, int(sample_len)))
+        self._mlx_whisper = mlx_whisper
+        # Warm up MLX ModelHolder cache once at initialization
+        ModelHolder.get_model(str(self.mlx_dir), mx.float16)
+
+    def transcribe_batch(self, audio_chunks: list[np.ndarray]) -> list[str]:
+        if not audio_chunks:
+            return []
+        results: list[str] = []
+        opts = dict(
+            path_or_hf_repo=str(self.mlx_dir),
+            language="bo",
+            task="transcribe",
+            fp16=True,
+            without_timestamps=True,
+            sample_len=self.sample_len,
+            no_speech_threshold=None,
+            condition_on_previous_text=False,
+            temperature=0.0,
+            compression_ratio_threshold=None,
+            logprob_threshold=None,
+        )
+        for chunk in audio_chunks:
+            res = self._mlx_whisper.transcribe(chunk, **opts)
+            t = (res.get("text") or "").strip()
+            if t and t.isascii():
+                t = clean_wylie_repetitions(t)
+            results.append(t)
+        return results
+
+
+class MPSWhisperPipeline:
+    """Runs batch inference for Tibetan Whisper on PyTorch MPS (or CUDA/CPU).
+
+    Uses float32 on MPS to avoid SDPA cross-attention overflow and scales batch size
+    automatically for large encoders (e.g. whisper-large-v3-turbo) to prevent MPS OOM.
     """
 
-    def __init__(self, model_id: str = BO_MPS_WHISPER_MODEL, device: str = "mps", batch_size: int = 6):
+    def __init__(
+        self,
+        model_id: str = BO_MPS_WHISPER_MODEL,
+        device: str = "mps",
+        batch_size: int | None = None,
+        max_new_tokens: int = BO_MAX_NEW_TOKENS,
+    ):
         self.model_id = model_id
         self.device = device
-        self.batch_size = batch_size
+        self.max_new_tokens = min(440, max(96, int(max_new_tokens)))
         self._gen_fn = GenerationMixin.generate
         try:
             self.processor = WhisperProcessor.from_pretrained(model_id)
@@ -48,14 +192,22 @@ class MPSWhisperPipeline:
                 WhisperFeatureExtractor.from_pretrained(model_id),
                 WhisperTokenizer.from_pretrained(model_id),
             )
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        self.dtype = dtype
         self.model = WhisperForConditionalGeneration.from_pretrained(
             model_id,
-            torch_dtype=torch.float32,
+            torch_dtype=dtype,
             low_cpu_mem_usage=True,
         ).to(self.device)
         self.model.eval()
         self.model.generation_config.forced_decoder_ids = None
         self.model.config.forced_decoder_ids = None
+
+        if batch_size is None:
+            is_large_encoder = getattr(self.model.config, "encoder_layers", 12) >= 24
+            self.batch_size = 2 if (device == "mps" and is_large_encoder) else 6
+        else:
+            self.batch_size = batch_size
 
         tokenizer = self.processor.tokenizer
         sot_seq = tokenizer.prefix_tokens
@@ -75,7 +227,7 @@ class MPSWhisperPipeline:
         for i in range(0, len(audio_chunks), self.batch_size):
             batch = audio_chunks[i : i + self.batch_size]
             inputs = self.processor(batch, sampling_rate=SAMPLE_RATE, return_tensors="pt")
-            feats = inputs.input_features.to(self.device, dtype=torch.float32)
+            feats = inputs.input_features.to(self.device, dtype=self.dtype)
             dec_ids = torch.tensor([self.prompt_ids] * len(batch), dtype=torch.long, device=self.device)
 
             with torch.no_grad():
@@ -83,16 +235,20 @@ class MPSWhisperPipeline:
                     self.model,
                     inputs=feats,
                     decoder_input_ids=dec_ids,
-                    max_new_tokens=96,
+                    max_new_tokens=self.max_new_tokens,
                     do_sample=False,
                     num_beams=1,
-                    repetition_penalty=1.35,
-                    no_repeat_ngram_size=3,
-                    length_penalty=1.0,
                 )
             if self.device == "mps" and hasattr(torch, "mps"):
                 torch.mps.synchronize()
-            decoded = self.processor.batch_decode(gen_ids, skip_special_tokens=True)
+            decoded = self.processor.batch_decode(
+                gen_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+            del feats, dec_ids, gen_ids
+            if self.device == "mps" and hasattr(torch, "mps"):
+                torch.mps.empty_cache()
             for txt in decoded:
                 t = (txt or "").strip()
                 if t and t.isascii():
@@ -409,13 +565,22 @@ def load_all_models(
         # Provide fallback handle for legacy callers expecting asr_models["zh"]
         asr_models["zh"] = asr_models.get("zh_anchor") or asr_models.get("lid_fast")
 
-    # 2. Tibetan ASR
+    # 2. Tibetan ASR (prefer native MLX fp16 on Apple Silicon, fallback to PyTorch MPS/CUDA or WhisperX)
     if load_bo_models:
-        if use_mps_for_bo and device == "mps":
-            bo_model = MPSWhisperPipeline(BO_MPS_WHISPER_MODEL, device="mps")
+        use_mlx = (
+            device == "mps"
+            and BO_WHISPER_BACKEND in ("auto", "mlx")
+            and _has_mlx_whisper()
+        )
+        if use_mlx:
+            print(f"Loading Tibetan Whisper via MLX fp16 ({BO_WHISPER_MODEL})...")
+            bo_model = MLXWhisperPipeline(BO_WHISPER_MODEL, mlx_dir=BO_MLX_WHISPER_DIR)
+        elif (use_mps_for_bo and device == "mps") or device == "cuda":
+            print(f"Loading Tibetan Whisper via PyTorch {device} ({BO_WHISPER_MODEL})...")
+            bo_model = MPSWhisperPipeline(BO_WHISPER_MODEL, device=device)
         else:
             bo_model = whisperx.load_model(
-                BO_MPS_WHISPER_MODEL,
+                BO_WHISPER_MODEL,
                 device if device != "mps" else "cpu",
                 compute_type=compute_type if device != "mps" else "float32",
                 language="bo",
